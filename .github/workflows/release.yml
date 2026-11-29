@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  release:
+    name: Quality, publish, tag & release
+    runs-on: ubuntu-latest
+    env:
+      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+
+    steps:
+      - name: Checkout (full history for tags)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Setup Node.js (npm publish CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Format (bun fmt)
+        run: bun fmt --check
+
+      - name: Typecheck (bun check)
+        run: bun check
+
+      - name: Test (bun:test)
+        run: bun test --parallel
+
+      - name: Build (dist)
+        run: bun run build
+
+      - name: Read package version
+        id: version
+        run: |
+          VERSION=$(bun -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+          if git rev-parse "v$VERSION" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Stop if this version was already released
+        if: steps.version.outputs.exists == 'true'
+        run: |
+          echo "Tag ${{ steps.version.outputs.tag }} already exists — nothing to release."
+
+      - name: Check npm registry for existing version
+        id: npm_state
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          if npm view "@rilaptra/patch@${{ steps.version.outputs.version }}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Warn about missing NPM_TOKEN secret
+        if: steps.version.outputs.exists == 'false' && env.HAS_NPM_TOKEN == 'false'
+        run: |
+          echo "::warning::NPM_TOKEN secret is not configured — skipping npmjs.org publish."
+
+      - name: Publish to npmjs.org (before tagging)
+        if: steps.version.outputs.exists == 'false' && env.HAS_NPM_TOKEN == 'true' && steps.npm_state.outputs.published != 'true'
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/.npmrc-npmjs
+        run: |
+          echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > "$NPM_CONFIG_USERCONFIG"
+          npm publish --access public --provenance
+          echo "Published ${{ steps.version.outputs.version }} to npmjs.org"
+
+      - name: Publish to GitHub Packages
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/.npmrc-ghpkg
+        run: |
+          {
+            echo "@rilaptra:registry=https://npm.pkg.github.com"
+            echo "//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}"
+          } > "$NPM_CONFIG_USERCONFIG"
+
+          if npm view "@rilaptra/patch@${{ steps.version.outputs.version }}" version >/dev/null 2>&1; then
+            echo "v${{ steps.version.outputs.version }} already exists on GitHub Packages — skipped."
+          else
+            npm publish
+            echo "Published ${{ steps.version.outputs.version }} to GitHub Packages"
+          fi
+
+      - name: Create and push tag
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          git tag "${{ steps.version.outputs.tag }}"
+          git push origin "${{ steps.version.outputs.tag }}"
+
+      - name: Extract changelog for this version
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          awk -v ver="$VERSION" '
+            $0 == "## [" ver "]" || index($0, "## [" ver "]") == 1 { flag=1; next }
+            (/^## \[/ || /^\[[^\]]+\]:/) && flag { exit }
+            flag { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if [ ! -s release-notes.md ]; then
+            echo "_No changelog entry found for v$VERSION — see [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)._" > release-notes.md
+          fi
+
+      - name: Create GitHub Release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            --title "v${{ steps.version.outputs.version }}" \
+            --target "$GITHUB_SHA" \
+            --notes-file release-notes.md

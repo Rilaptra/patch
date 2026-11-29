@@ -1,0 +1,65 @@
+{
+  "name": "@rilaptra/patch",
+  "version": "1.0.0",
+  "description": "Zero-dependency, Bun-first patch engine and AI agent diff toolkit — SEARCH/REPLACE, unified diff, diagnostics skeleton generator, and interactive Review UI.",
+  "keywords": [
+    "ai",
+    "agent",
+    "bun",
+    "cli",
+    "diff",
+    "llm",
+    "patch",
+    "search-replace",
+    "unified-diff",
+    "zero-dependency"
+  ],
+  "homepage": "https://github.com/Rilaptra/patch#readme",
+  "bugs": {
+    "url": "https://github.com/Rilaptra/patch/issues"
+  },
+  "license": "MIT",
+  "author": "Rilaptra",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rilaptra/patch.git"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "rpatch": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && bun build ./src/cli.ts --outfile ./dist/cli.js --target bun",
+    "compile": "bun build --compile ./src/cli.ts --outfile dist/rpatch",
+    "dev": "bun run src/cli.ts",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
+    "prepublishOnly": "bun run format:check && bun run typecheck && bun test --parallel && bun run build",
+    "test": "bun test --parallel",
+    "typecheck": "bun check"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "packageManager": "bun@1.4.5"
+}
