@@ -4,6 +4,17 @@ import { eqExact, findPositions } from "../engine/apply.js";
 import type { Diagnostic, SkeletonResult } from "../types.js";
 import { hashContent, normalizePath, safeAbsPath } from "../utils/path.js";
 
+export const RE_RUFF_DIAG =
+  /^(\S+?):(\d+):(\d+):\s+([A-Z]{1,4}\d{3,4})\s+(.*)$/;
+export const RE_MYPY_DIAG =
+  /^(\S+?):(\d+)(?::(\d+))?:\s*(?:error|note):\s*(.*?)(?:\s+\[([^\]]+)\])?$/;
+export const RE_PYRIGHT_DIAG =
+  /^\s*(\S+?):(\d+):(\d+)\s+-\s+(?:error|warning):\s*(.*?)(?:\s+\(([^)]+)\))?$/;
+export const RE_DOTNET_DIAG =
+  /^\s*(\S+?)\((\d+),(\d+)\):\s*(?:error|warning)\s+(CS\d+|MSB\d+):\s*(.*?)(?:\s+\[[^\]]+\])?$/;
+export const RE_BUNTEST_STACK =
+  /^\s*at\s+(?:.*?\()?([^():\s][^:]*?):(\d+):(\d+)\)?\s*$/;
+
 export const RE_BIOME_DIAG =
   /^(\S+?)(?::(\d+):(\d+))?\s+(lint\/\S*|format|parse|organizeImports|assist\/\S*|syntax\/\S*|configuration\/\S*)(?:\s+FIXABLE)?\s*━/;
 export const RE_TSC_PIPE =
@@ -15,6 +26,7 @@ export function parseDiagnostics(raw: string): Diagnostic[] {
   const lines = Bun.stripANSI(raw).split("\n");
   const diags: Diagnostic[] = [];
   const seen = new Set<string>();
+  let lastBunTestMsg = "";
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, "");
@@ -62,6 +74,112 @@ export function parseDiagnostics(raw: string): Diagnostic[] {
         rule: tsc[4],
         message: tsc[5],
       });
+      continue;
+    }
+
+    const dotnet = RE_DOTNET_DIAG.exec(line);
+    if (dotnet) {
+      const path = normalizePath(dotnet[1]);
+      if (!path) continue;
+      const diagLine = Number.parseInt(dotnet[2], 10);
+      const key = `${path}:${diagLine}:${dotnet[4]}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      diags.push({
+        path,
+        line: diagLine,
+        col: Number.parseInt(dotnet[3], 10),
+        source: "dotnet",
+        rule: dotnet[4],
+        message: dotnet[5],
+      });
+      continue;
+    }
+
+    const ruff = RE_RUFF_DIAG.exec(line);
+    if (ruff) {
+      const path = normalizePath(ruff[1]);
+      if (!path) continue;
+      const diagLine = Number.parseInt(ruff[2], 10);
+      const key = `${path}:${diagLine}:${ruff[4]}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      diags.push({
+        path,
+        line: diagLine,
+        col: Number.parseInt(ruff[3], 10),
+        source: "ruff",
+        rule: ruff[4],
+        message: ruff[5],
+      });
+      continue;
+    }
+
+    const mypy = RE_MYPY_DIAG.exec(line);
+    if (mypy && !line.includes(" - error TS")) {
+      const path = normalizePath(mypy[1]);
+      if (!path) continue;
+      const diagLine = Number.parseInt(mypy[2], 10);
+      const rule = mypy[5] ?? "mypy";
+      const key = `${path}:${diagLine}:${rule}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      diags.push({
+        path,
+        line: diagLine,
+        col: mypy[3] ? Number.parseInt(mypy[3], 10) : undefined,
+        source: "mypy",
+        rule,
+        message: mypy[4],
+      });
+      continue;
+    }
+
+    const pyright = RE_PYRIGHT_DIAG.exec(line);
+    if (pyright && !/^TS\d+$/.test(pyright[5] ?? "")) {
+      const path = normalizePath(pyright[1]);
+      if (!path) continue;
+      const diagLine = Number.parseInt(pyright[2], 10);
+      const rule = pyright[5] ?? "pyright";
+      const key = `${path}:${diagLine}:${rule}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      diags.push({
+        path,
+        line: diagLine,
+        col: Number.parseInt(pyright[3], 10),
+        source: "pyright",
+        rule,
+        message: pyright[4],
+      });
+      continue;
+    }
+
+    if (/^\(fail\)\s+/.test(line.trim()) || /^error:\s+/.test(line.trim())) {
+      lastBunTestMsg = line.trim();
+      continue;
+    }
+
+    const bunStack = RE_BUNTEST_STACK.exec(line);
+    if (bunStack && lastBunTestMsg) {
+      const rawLoc = bunStack[1];
+      if (rawLoc.includes("node_modules") || rawLoc.startsWith("bun:"))
+        continue;
+      const path = normalizePath(rawLoc);
+      if (!path) continue;
+      const diagLine = Number.parseInt(bunStack[2], 10);
+      const key = `${path}:${diagLine}:bun-test`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      diags.push({
+        path,
+        line: diagLine,
+        col: Number.parseInt(bunStack[3], 10),
+        source: "bun-test",
+        rule: "test-failure",
+        message: lastBunTestMsg,
+      });
+      lastBunTestMsg = "";
     }
   }
 

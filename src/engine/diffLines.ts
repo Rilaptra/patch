@@ -83,12 +83,20 @@ export function buildPayload(
         lines = raw.map((s) => ({ t: "del" as const, s }));
         header = "Delete file";
         line = 1;
+      } else if (op.kind === "rename") {
+        lines = [
+          { t: "del", s: patch.path },
+          { t: "add", s: op.to },
+        ];
+        header = `Rename -> ${op.to}`;
+        line = 1;
       } else {
         lines = diffLines(op.search, op.replace);
         header = op.headerText ?? `Block ${opIdx + 1}`;
         line =
           op.lineHint !== undefined ? op.lineHint + 1 : opr?.nearestMatch?.line;
       }
+      const replaceLines = op.kind === "replace" ? [...op.replace] : undefined;
       return {
         id,
         header,
@@ -97,6 +105,7 @@ export function buildPayload(
         matchType: opr?.matchType,
         line,
         lines,
+        replaceLines,
       };
     });
     const flat = hunks.flatMap((h) => h.lines);
@@ -141,7 +150,9 @@ export function formatDryRun(
         ? c.cyanBold("[create]")
         : file.action === "delete"
           ? c.cyanBold("[delete]")
-          : "";
+          : file.action === "rename"
+            ? c.cyanBold("[rename]")
+            : "";
     const head = `${icon} ${c.bold(file.path)} ${actionLabel} ${c.green(`+${file.adds}`)} ${c.red(`-${file.dels}`)}`;
     out.push(wrapTerminalLine(head, maxWidth));
     if (file.error) {

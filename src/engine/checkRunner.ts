@@ -46,6 +46,65 @@ export function runCheck(
     return spawnCommand(cmd, baseDir);
   }
 
+  if (tool === "test") {
+    return spawnCommand([bunBin, "test"], baseDir);
+  }
+
+  if (tool === "ruff") {
+    const ruffBin = Bun.which("ruff");
+    if (!ruffBin) {
+      return {
+        ok: false,
+        command: "ruff check .",
+        output: "ruff not found in PATH",
+        exitCode: 127,
+      };
+    }
+    return spawnCommand(
+      [ruffBin, "check", "--output-format", "concise", "."],
+      baseDir,
+    );
+  }
+
+  if (tool === "mypy") {
+    const mypyBin = Bun.which("mypy");
+    if (!mypyBin) {
+      return {
+        ok: false,
+        command: "mypy .",
+        output: "mypy not found in PATH",
+        exitCode: 127,
+      };
+    }
+    return spawnCommand([mypyBin, "--show-column-numbers", "."], baseDir);
+  }
+
+  if (tool === "pyright") {
+    const pyrightBin = Bun.which("pyright");
+    if (!pyrightBin) {
+      return {
+        ok: false,
+        command: "pyright",
+        output: "pyright not found in PATH",
+        exitCode: 127,
+      };
+    }
+    return spawnCommand([pyrightBin], baseDir);
+  }
+
+  if (tool === "dotnet") {
+    const dotnetBin = Bun.which("dotnet");
+    if (!dotnetBin) {
+      return {
+        ok: false,
+        command: "dotnet build",
+        output: "dotnet not found in PATH",
+        exitCode: 127,
+      };
+    }
+    return spawnCommand([dotnetBin, "build", "--nologo", "-v", "q"], baseDir);
+  }
+
   // auto: run bun check (or tsc) and biome check if configured
   const outputs: string[] = [];
   const commands: string[] = [];
@@ -92,4 +151,36 @@ export function runGitDiff(baseDir = process.cwd()): CheckRunResult {
     };
   }
   return spawnCommand([gitBin, "diff"], baseDir);
+}
+
+export function runGitCommitDiff(
+  ref: string,
+  baseDir = process.cwd(),
+): CheckRunResult {
+  const gitBin = Bun.which("git");
+  if (!gitBin) {
+    return {
+      ok: false,
+      command: `git show ${ref}`,
+      output: "git executable not found in PATH",
+      exitCode: 127,
+    };
+  }
+  return spawnCommand([gitBin, "show", "--format=", "--patch", ref], baseDir);
+}
+
+export function stageGitFiles(
+  paths: string[],
+  baseDir = process.cwd(),
+): CheckRunResult {
+  const gitBin = Bun.which("git");
+  if (!gitBin) {
+    return {
+      ok: false,
+      command: "git add",
+      output: "git executable not found in PATH",
+      exitCode: 127,
+    };
+  }
+  return spawnCommand([gitBin, "add", "--", ...paths], baseDir);
 }

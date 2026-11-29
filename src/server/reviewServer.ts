@@ -2,7 +2,12 @@ import { existsSync } from "node:fs";
 
 import { applyPatches } from "../engine/apply.js";
 import { buildPayload } from "../engine/diffLines.js";
-import type { FileApplyResult, FilePatch, Flags } from "../types.js";
+import type {
+  FileApplyResult,
+  FilePatch,
+  Flags,
+  PathPolicy,
+} from "../types.js";
 import { log } from "../utils/logger.js";
 import { safeAbsPath } from "../utils/path.js";
 import { REVIEW_HTML } from "./reviewHtml.js";
@@ -25,6 +30,8 @@ export function openBrowser(url: string): void {
 export interface ReviewServerCallbacks {
   onApply?: (results: FileApplyResult[]) => void;
   onExit?: (code: number) => void;
+  pathPolicy?: PathPolicy;
+  expectedHashes?: Record<string, string>;
 }
 
 export function startReviewServer(
@@ -78,14 +85,28 @@ export function startReviewServer(
       if (req.method === "POST" && url.pathname === "/api/apply") {
         const body = (await req.json().catch(() => ({}))) as {
           approved?: string[];
+          edits?: Record<string, string>;
         };
         const approved = new Set(body.approved ?? []);
-        const results = applyPatches(patches, {
+        const edits = body.edits ?? {};
+        const effectivePatches: FilePatch[] = patches.map((patch, fileIdx) => ({
+          ...patch,
+          ops: patch.ops.map((op, opIdx) => {
+            const id = `${fileIdx}:${opIdx}`;
+            if (op.kind === "replace" && typeof edits[id] === "string") {
+              const nextLines = edits[id].replace(/\r\n/g, "\n").split("\n");
+              return { ...op, replace: nextLines };
+            }
+            return op;
+          }),
+        }));
+        const results = applyPatches(effectivePatches, {
           write: true,
           approved,
           exact: flags.exact,
           baseDir: activeRoot,
-          expectedHashes: flags.expectedHash,
+          expectedHashes: callbacks.expectedHashes ?? flags.expectedHash,
+          pathPolicy: callbacks.pathPolicy,
         });
         callbacks.onApply?.(results);
         const ok = results.every((r) => r.status !== "error");

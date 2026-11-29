@@ -4,8 +4,29 @@ import { normalizePath } from "../utils/path.js";
 export const RE_SEARCH = /^<{7}\s*SEARCH/i;
 export const RE_REPLACE = /^>{7}\s*REPLACE/i;
 export const RE_DELETE = /^>{7}\s*DELETE/i;
+export const RE_RENAME = /^>{7}\s*RENAME\s+(.+?)\s*$/i;
 export const RE_SEPARATOR = /^={7,}$/;
 export const RE_HEADER = /^-{3,}\s+(.+?)\s*$/;
+export const RE_SHA256_COMMENT = /^\/\/\s*sha256:\s*([a-f0-9]{64})\s*$/i;
+
+export function extractEmbeddedHashes(text: string): Record<string, string> {
+  const hashes: Record<string, string> = {};
+  const lines = text.replace(/\r/g, "").split("\n");
+  let lastPath: string | null = null;
+  for (const line of lines) {
+    const header = RE_HEADER.exec(line);
+    if (header) {
+      const rawTarget = header[1].split(/\s+->\s+/)[0];
+      lastPath = normalizePath(rawTarget);
+      continue;
+    }
+    const sha = RE_SHA256_COMMENT.exec(line.trim());
+    if (sha && lastPath) {
+      hashes[lastPath] = sha[1].toLowerCase();
+    }
+  }
+  return hashes;
+}
 
 export function parseSearchReplace(lines: string[]): ParseOutcome {
   const patches: FilePatch[] = [];
@@ -105,10 +126,33 @@ export function parseSearchReplace(lines: string[]): ParseOutcome {
       current!.ops.push({ kind: "delete" });
       continue;
     }
+    const rename = RE_RENAME.exec(trimmed);
+    if (rename) {
+      if (!resolveCurrent()) {
+        errors.push(
+          `RENAME marker without file header (line ${i + 1}) — skipped`,
+        );
+        continue;
+      }
+      const dest = normalizePath(rename[1]);
+      if (!dest) {
+        errors.push(`Invalid RENAME destination (line ${i + 1}) — skipped`);
+      } else {
+        current!.ops.push({ kind: "rename", to: dest });
+      }
+      continue;
+    }
     const header = RE_HEADER.exec(line);
     if (header) {
-      const p = normalizePath(header[1]);
+      const arrowParts = header[1].split(/\s+->\s+/);
+      const p = normalizePath(arrowParts[0]);
       if (p) pendingHeader = p;
+      if (arrowParts.length === 2 && p) {
+        const dest = normalizePath(arrowParts[1]);
+        if (dest && resolveCurrent()) {
+          current!.ops.push({ kind: "rename", to: dest });
+        }
+      }
     }
   }
   flush();

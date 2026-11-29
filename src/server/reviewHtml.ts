@@ -175,6 +175,60 @@ export const REVIEW_HTML = `<!doctype html>
         cursor: pointer;
         user-select: none;
       }
+      .hunk.focused {
+        outline: 2px solid var(--blue);
+        outline-offset: -2px;
+      }
+      .hunk-tools {
+        margin-left: auto;
+        display: flex;
+        gap: 6px;
+      }
+      .inline-editor {
+        width: 100%;
+        min-height: 110px;
+        background: #0d1117;
+        color: var(--text);
+        border: 0;
+        border-top: 1px solid var(--border);
+        padding: 10px 14px;
+        font: 12.5px/1.45 ui-monospace, Consolas, monospace;
+        resize: vertical;
+      }
+      .sbs-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 12.5px;
+      }
+      .sbs-cell {
+        padding: 0 10px;
+        white-space: pre-wrap;
+        word-break: break-all;
+        border-right: 1px solid var(--border);
+      }
+      .sbs-cell:nth-child(2n) {
+        border-right: none;
+      }
+      .sbs-cell.add {
+        background: var(--green-bg);
+      }
+      .sbs-cell.del {
+        background: var(--red-bg);
+      }
+      .sbs-cell.ctx {
+        color: var(--muted);
+      }
+      mark.wd-add {
+        background: rgba(63, 185, 80, 0.35);
+        color: inherit;
+        border-radius: 2px;
+      }
+      mark.wd-del {
+        background: rgba(248, 81, 73, 0.35);
+        color: inherit;
+        border-radius: 2px;
+      }
       .hunk-body {
         padding: 4px 0;
       }
@@ -247,6 +301,7 @@ export const REVIEW_HTML = `<!doctype html>
       </div>
       <div id="stats"></div>
       <div class="actions">
+        <button id="toggleView" title="Toggle Unified / Side-by-Side (v)">Side-by-Side</button>
         <button id="acceptAll">Accept All</button>
         <button id="rejectAll">Reject All</button>
         <button id="apply" class="primary" disabled>Apply</button>
@@ -259,6 +314,10 @@ export const REVIEW_HTML = `<!doctype html>
         "use strict";
         var app = document.getElementById("app");
         var applyBtn = document.getElementById("apply");
+        var viewMode = "unified";
+        var cachedData = null;
+        var edits = {};
+        var focusedIdx = -1;
 
         function esc(s) {
           return String(s)
@@ -266,6 +325,72 @@ export const REVIEW_HTML = `<!doctype html>
             .replace(/</g, "&lt;")
             .replace(/>/g, "&gt;")
             .replace(/"/g, "&quot;");
+        }
+
+        function wordDiffHtml(oldStr, newStr) {
+          var a = oldStr.split(/(\s+)/);
+          var b = newStr.split(/(\s+)/);
+          var p = 0;
+          while (p < a.length && p < b.length && a[p] === b[p]) p++;
+          var sA = a.length - 1;
+          var sB = b.length - 1;
+          while (sA >= p && sB >= p && a[sA] === b[sB]) {
+            sA--;
+            sB--;
+          }
+          var delHtml =
+            esc(a.slice(0, p).join("")) +
+            (sA >= p ? '<mark class="wd-del">' + esc(a.slice(p, sA + 1).join("")) + "</mark>" : "") +
+            esc(a.slice(sA + 1).join(""));
+          var addHtml =
+            esc(b.slice(0, p).join("")) +
+            (sB >= p ? '<mark class="wd-add">' + esc(b.slice(p, sB + 1).join("")) + "</mark>" : "") +
+            esc(b.slice(sB + 1).join(""));
+          return { delHtml: delHtml, addHtml: addHtml };
+        }
+
+        function renderHunkLines(lines) {
+          if (viewMode === "sbs") {
+            var rows = '<div class="sbs-grid">';
+            var i = 0;
+            while (i < lines.length) {
+              if (lines[i].t === "del" && lines[i + 1] && lines[i + 1].t === "add") {
+                var pair = wordDiffHtml(lines[i].s, lines[i + 1].s);
+                rows +=
+                  '<div class="sbs-cell del">' +
+                  (pair.delHtml || " ") +
+                  '</div><div class="sbs-cell add">' +
+                  (pair.addHtml || " ") +
+                  "</div>";
+                i += 2;
+              } else if (lines[i].t === "del") {
+                rows += '<div class="sbs-cell del">' + esc(lines[i].s || " ") + '</div><div class="sbs-cell"> </div>';
+                i++;
+              } else if (lines[i].t === "add") {
+                rows += '<div class="sbs-cell"> </div><div class="sbs-cell add">' + esc(lines[i].s || " ") + "</div>";
+                i++;
+              } else {
+                var c = esc(lines[i].s || " ");
+                rows += '<div class="sbs-cell ctx">' + c + '</div><div class="sbs-cell ctx">' + c + "</div>";
+                i++;
+              }
+            }
+            return rows + "</div>";
+          }
+          var html = "";
+          for (var j = 0; j < lines.length; j++) {
+            var l = lines[j];
+            if (l.t === "del" && lines[j + 1] && lines[j + 1].t === "add") {
+              var wp = wordDiffHtml(l.s, lines[j + 1].s);
+              html += '<div class="dl del"><span class="sign">-</span>' + (wp.delHtml || " ") + "</div>";
+              html += '<div class="dl add"><span class="sign">+</span>' + (wp.addHtml || " ") + "</div>";
+              j++;
+              continue;
+            }
+            var sign = l.t === "add" ? "+" : l.t === "del" ? "-" : " ";
+            html += '<div class="dl ' + l.t + '"><span class="sign">' + sign + "</span>" + esc(l.s || " ") + "</div>";
+          }
+          return html;
         }
 
         function refreshApplyBtn() {
@@ -286,6 +411,7 @@ export const REVIEW_HTML = `<!doctype html>
         }
 
         function renderFiles(data) {
+          cachedData = data;
           var frag = document.createDocumentFragment();
           var totalHunks = 0;
           var totalAdd = 0;
@@ -302,7 +428,9 @@ export const REVIEW_HTML = `<!doctype html>
                 ? '<span class="badge action">+ new file</span>'
                 : f.action === "delete"
                   ? '<span class="badge action">delete</span>'
-                  : "";
+                  : f.action === "rename"
+                    ? '<span class="badge action">rename</span>'
+                    : "";
             head.innerHTML =
               '<span class="file-path">' +
               esc(f.path) +
@@ -364,23 +492,36 @@ export const REVIEW_HTML = `<!doctype html>
               hh.innerHTML = labelHtml + chips;
               var cb = hh.querySelector('input[type="checkbox"]');
               if (cb) cb.addEventListener("change", refreshApplyBtn);
+              if (!bad && Array.isArray(h.replaceLines)) {
+                var tools = document.createElement("div");
+                tools.className = "hunk-tools";
+                var editBtn = document.createElement("button");
+                editBtn.className = "sm";
+                editBtn.textContent = edits[h.id] !== undefined ? "Edited ✓" : "Edit";
+                editBtn.addEventListener("click", function () {
+                  var existing = wrap.querySelector("textarea.inline-editor");
+                  if (existing) {
+                    existing.remove();
+                    return;
+                  }
+                  var ta = document.createElement("textarea");
+                  ta.className = "inline-editor";
+                  ta.value = edits[h.id] !== undefined ? edits[h.id] : h.replaceLines.join("\n");
+                  ta.addEventListener("input", function () {
+                    edits[h.id] = ta.value;
+                    editBtn.textContent = "Edited ✓";
+                  });
+                  wrap.appendChild(ta);
+                  ta.focus();
+                });
+                tools.appendChild(editBtn);
+                hh.appendChild(tools);
+              }
               wrap.appendChild(hh);
 
               var body = document.createElement("div");
               body.className = "hunk-body";
-              var html = "";
-              h.lines.forEach(function (l) {
-                var sign = l.t === "add" ? "+" : l.t === "del" ? "-" : " ";
-                html +=
-                  '<div class="dl ' +
-                  l.t +
-                  '"><span class="sign">' +
-                  sign +
-                  "</span>" +
-                  esc(l.s || " ") +
-                  "</div>";
-              });
-              body.innerHTML = html;
+              body.innerHTML = renderHunkLines(h.lines);
               wrap.appendChild(body);
 
               if (h.error) {
@@ -479,7 +620,7 @@ export const REVIEW_HTML = `<!doctype html>
           fetch("/api/apply", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ approved: approved }),
+            body: JSON.stringify({ approved: approved, edits: edits }),
           })
             .then(function (r) {
               return r.json();
@@ -490,6 +631,13 @@ export const REVIEW_HTML = `<!doctype html>
             .catch(function (err) {
               renderDone("Failed to contact server: " + err, []);
             });
+        });
+
+        document.getElementById("toggleView").addEventListener("click", function () {
+          viewMode = viewMode === "unified" ? "sbs" : "unified";
+          document.getElementById("toggleView").textContent =
+            viewMode === "unified" ? "Side-by-Side" : "Unified";
+          if (cachedData) renderFiles(cachedData);
         });
 
         document.getElementById("acceptAll").addEventListener("click", function () {
@@ -512,6 +660,37 @@ export const REVIEW_HTML = `<!doctype html>
               closeTab();
             })
             .catch(function () {});
+        });
+
+        document.addEventListener("keydown", function (e) {
+          if (e.target && (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT")) return;
+          var hunks = Array.prototype.slice.call(document.querySelectorAll(".hunk"));
+          if (e.key === "j" && hunks.length > 0) {
+            focusedIdx = Math.min(hunks.length - 1, focusedIdx + 1);
+            hunks.forEach(function (el, idx) {
+              el.classList.toggle("focused", idx === focusedIdx);
+            });
+            hunks[focusedIdx].scrollIntoView({ block: "center", behavior: "smooth" });
+          } else if (e.key === "k" && hunks.length > 0) {
+            focusedIdx = Math.max(0, focusedIdx - 1);
+            hunks.forEach(function (el, idx) {
+              el.classList.toggle("focused", idx === focusedIdx);
+            });
+            hunks[focusedIdx].scrollIntoView({ block: "center", behavior: "smooth" });
+          } else if (e.key === " " && focusedIdx >= 0 && hunks[focusedIdx]) {
+            e.preventDefault();
+            var cb = hunks[focusedIdx].querySelector('input[type="checkbox"]');
+            if (cb && !cb.disabled) {
+              cb.checked = !cb.checked;
+              refreshApplyBtn();
+            }
+          } else if (e.key === "v") {
+            document.getElementById("toggleView").click();
+          } else if (e.key === "Enter" && !applyBtn.disabled) {
+            applyBtn.click();
+          } else if (e.key === "Escape") {
+            document.getElementById("cancel").click();
+          }
         });
 
         fetch("/api/patch")

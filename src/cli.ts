@@ -5,22 +5,43 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 import { applyPatches, createBackupArchive } from "./engine/apply.js";
-import { runCheck, runGitDiff } from "./engine/checkRunner.js";
+import {
+  runCheck,
+  runGitCommitDiff,
+  runGitDiff,
+  stageGitFiles,
+} from "./engine/checkRunner.js";
 import { formatDryRun } from "./engine/diffLines.js";
+import {
+  findLatestBackup,
+  restoreBackupArchive,
+  reversePatches,
+} from "./engine/rollback.js";
+import { verifyAndMaybeRollback } from "./engine/verify.js";
+import { startMcpServer } from "./mcp/server.js";
 import { detectFormat, preprocessMarkdownInput } from "./parsers/detect.js";
 import { buildSkeleton, parseDiagnostics } from "./parsers/diagnostics.js";
-import { parseSearchReplace } from "./parsers/searchReplace.js";
+import {
+  extractEmbeddedHashes,
+  parseSearchReplace,
+} from "./parsers/searchReplace.js";
 import { parseUnified } from "./parsers/unified.js";
 import { startReviewServer } from "./server/reviewServer.js";
+import { notifyOs, runTuiHomeMenu, runTuiReview } from "./tui/interactive.js";
 import type {
   FileApplyResult,
   Flags,
   InputFormat,
   JsonlEvent,
   JsonReport,
+  PathPolicy,
+  VerificationReport,
 } from "./types.js";
 import { parseArgs, printHelp, shouldRunHeadless } from "./utils/args.js";
+import { readClipboard, writeClipboard } from "./utils/clipboard.js";
+import { DEFAULT_PROTECTED_PATHS, loadConfig } from "./utils/config.js";
 import { c, log, write } from "./utils/logger.js";
+import { RPATCH_PROMPT_SPEC } from "./utils/promptSpec.js";
 
 function isStructuredOutput(flags: Flags): boolean {
   return flags.json || flags.jsonl;
@@ -77,11 +98,16 @@ function emitReport(params: {
   parseErrors: string[];
   files: FileApplyResult[];
   backupPath?: string | null;
+  verification?: VerificationReport;
+  staged?: string[];
 }): void {
   const changed = params.files.filter((f) => f.status === "changed").length;
   const failed = params.files.filter((f) => f.status === "error").length;
   const skipped = params.files.filter((f) => f.status === "skipped").length;
-  const ok = failed === 0 && !params.aborted;
+  const ok =
+    failed === 0 &&
+    !params.aborted &&
+    (!params.verification || params.verification.ok);
 
   if (params.flags.jsonl) {
     writeJsonlEvent({
@@ -106,6 +132,8 @@ function emitReport(params: {
         ? { backupPath: params.backupPath }
         : {}),
       summary: { changed, failed, skipped },
+      ...(params.verification ? { verification: params.verification } : {}),
+      ...(params.staged ? { staged: params.staged } : {}),
     });
     return;
   }
@@ -122,6 +150,8 @@ function emitReport(params: {
     parseErrors: params.parseErrors,
     summary: { changed, failed, skipped },
     files: params.files,
+    ...(params.verification ? { verification: params.verification } : {}),
+    ...(params.staged ? { staged: params.staged } : {}),
   };
   writeJsonStdout(report);
 }
@@ -153,7 +183,9 @@ function printSummary(results: FileApplyResult[]): void {
         ? "created"
         : r.action === "delete"
           ? "deleted"
-          : `${r.ops.length} block(s) applied`;
+          : r.action === "rename"
+            ? `renamed -> ${r.renamedTo ?? ""}`
+            : `${r.ops.length} block(s) applied`;
     const fuzzyNote =
       fuzzy.length > 0 ? c.yellow(` (${fuzzy.length} fuzzy-matched)`) : "";
     write(`${c.green(`✓ ${r.path} — ${label}${fuzzyNote}`)}\n`);
@@ -238,6 +270,38 @@ async function readInput(
     return res.output;
   }
 
+  if (flags.fromCommit) {
+    const res = runGitCommitDiff(flags.fromCommit, activeRoot);
+    if (!res.ok) {
+      const msg = `Failed to run \`${res.command}\`: ${res.output.trim() || `exit code ${res.exitCode}`}`;
+      if (isStructuredOutput(flags)) printStructuredError(msg, flags);
+      else log.error(msg);
+      process.exitCode = 1;
+      return null;
+    }
+    if (!res.output.trim()) {
+      const msg = `Commit ${flags.fromCommit} has no diff changes.`;
+      if (isStructuredOutput(flags))
+        printStructuredError(msg, flags, "unified");
+      else log.info(msg);
+      process.exitCode = 0;
+      return null;
+    }
+    return res.output;
+  }
+
+  if (flags.clipboard) {
+    const clip = readClipboard();
+    if (!clip.ok || !clip.text.trim()) {
+      const msg = clip.error || "Clipboard is empty — no diff input was found.";
+      if (isStructuredOutput(flags)) printStructuredError(msg, flags);
+      else log.error(msg);
+      process.exitCode = 1;
+      return null;
+    }
+    return clip.text;
+  }
+
   if (input && input !== "-") {
     const abs = resolve(process.cwd(), input);
     if (!existsSync(abs)) {
@@ -271,6 +335,15 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     printHelp();
     return;
   }
+  if (flags.prompt) {
+    if (flags.copy) {
+      const res = writeClipboard(RPATCH_PROMPT_SPEC);
+      if (res.ok) log.success("Copied rpatch AI protocol spec to clipboard.");
+      else log.warn(res.error ?? "Failed to copy prompt spec to clipboard.");
+    }
+    write(RPATCH_PROMPT_SPEC);
+    return;
+  }
 
   const activeRoot = flags.cwd
     ? resolve(process.cwd(), flags.cwd)
@@ -281,6 +354,71 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     else log.error(msg);
     process.exitCode = 1;
     return;
+  }
+
+  const config = loadConfig(activeRoot);
+  if (!flags.exact && config.exact) flags.exact = true;
+  if (!flags.atomic && config.atomic) flags.atomic = true;
+  if (!flags.backup && config.backup) flags.backup = true;
+  if (!flags.verify && config.verify) flags.verify = config.verify;
+  if (!flags.rollbackOnFail && config.rollbackOnFail)
+    flags.rollbackOnFail = true;
+  if (!flags.notify && config.notify) flags.notify = true;
+  if (flags.context === 3 && config.context) flags.context = config.context;
+
+  if (flags.mcp) {
+    await startMcpServer(activeRoot);
+    return;
+  }
+
+  if (flags.undo || flags.restore) {
+    const target =
+      typeof flags.restore === "string"
+        ? resolve(activeRoot, flags.restore)
+        : findLatestBackup(activeRoot);
+    if (!target) {
+      const msg = "No rpatch backup archive found to restore.";
+      if (isStructuredOutput(flags)) printStructuredError(msg, flags);
+      else log.error(msg);
+      process.exitCode = 1;
+      return;
+    }
+    const restored = await restoreBackupArchive(target, activeRoot);
+    if (isStructuredOutput(flags)) {
+      writeJsonStdout(restored);
+    } else if (restored.ok) {
+      log.success(
+        `Restored ${restored.restored.length} file(s) and removed ${restored.removed.length} created file(s) from ${restored.archivePath}`,
+      );
+    } else {
+      for (const err of restored.errors) log.error(err);
+    }
+    process.exitCode = restored.ok ? 0 : 1;
+    return;
+  }
+
+  const canShowTuiMenu =
+    !input &&
+    !flags.fromCheck &&
+    !flags.fromGit &&
+    !flags.fromCommit &&
+    !flags.clipboard &&
+    !isStructuredOutput(flags) &&
+    !flags.yes &&
+    !flags.agent &&
+    Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (canShowTuiMenu) {
+    const choice = await runTuiHomeMenu(activeRoot);
+    if (choice === "exit") return;
+    if (choice === "clipboard") flags.clipboard = true;
+    else if (choice === "check") flags.fromCheck = "auto";
+    else if (choice === "git") flags.fromGit = true;
+    else if (choice === "undo") {
+      return main(["undo", ...(flags.cwd ? [`--cwd=${flags.cwd}`] : [])]);
+    } else if (choice === "prompt") {
+      write(RPATCH_PROMPT_SPEC);
+      return;
+    }
   }
 
   const rawText = await readInput(input, flags, activeRoot);
@@ -325,6 +463,13 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     }
     if (flags.out) {
       writeFileSync(resolve(activeRoot, flags.out), skeleton);
+    }
+    if (flags.copy) {
+      const copied = writeClipboard(skeleton);
+      if (!isStructuredOutput(flags)) {
+        if (copied.ok) log.success("Skeleton copied to clipboard.");
+        else log.warn(copied.error ?? "Failed to copy skeleton to clipboard.");
+      }
     }
     if (isStructuredOutput(flags)) {
       const payload = {
@@ -374,12 +519,31 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
-  const preview = applyPatches(patches, {
+  let activePatches = patches;
+  if (flags.reverse) {
+    const rev = reversePatches(patches);
+    activePatches = rev.patches;
+    errors.push(...rev.warnings);
+    if (!isStructuredOutput(flags)) {
+      for (const w of rev.warnings) log.warn(w);
+    }
+  }
+
+  const embeddedHashes = flags.ignoreHash ? {} : extractEmbeddedHashes(text);
+  const effectiveExpectedHashes = { ...embeddedHashes, ...flags.expectedHash };
+  const pathPolicy: PathPolicy = {
+    protectedPaths: config.protectedPaths ?? [...DEFAULT_PROTECTED_PATHS],
+    allowPaths: config.allowPaths,
+    allowProtected: flags.allowProtected,
+  };
+
+  const preview = applyPatches(activePatches, {
     write: false,
     approved: null,
     exact: flags.exact,
     baseDir: activeRoot,
-    expectedHashes: flags.expectedHash,
+    expectedHashes: effectiveExpectedHashes,
+    pathPolicy,
   });
 
   if (flags.dryRun) {
@@ -394,7 +558,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
         files: preview,
       });
     } else {
-      write(formatDryRun(patches, preview, activeRoot));
+      write(formatDryRun(activePatches, preview, activeRoot));
     }
     process.exitCode = preview.some((r) => r.status === "error") ? 1 : 0;
     return;
@@ -424,13 +588,16 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     }
 
     let backupPath: string | null | undefined;
+    if (flags.verify && flags.rollbackOnFail && !flags.backup) {
+      flags.backup = true;
+    }
     if (flags.backup) {
       const targetArchive =
         typeof flags.backup === "string"
           ? resolve(activeRoot, flags.backup)
           : join(activeRoot, `.rpatch-backup-${Date.now()}.tar.gz`);
       const backup = await createBackupArchive(
-        patches,
+        activePatches,
         activeRoot,
         targetArchive,
       );
@@ -442,13 +609,40 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       }
     }
 
-    const results = applyPatches(patches, {
+    const results = applyPatches(activePatches, {
       write: true,
       approved: null,
       exact: flags.exact,
       baseDir: activeRoot,
-      expectedHashes: flags.expectedHash,
+      expectedHashes: effectiveExpectedHashes,
+      pathPolicy,
     });
+    const applyFailed = results.some((r) => r.status === "error");
+
+    let verification: VerificationReport | undefined;
+    if (flags.verify && !applyFailed) {
+      verification = await verifyAndMaybeRollback({
+        spec: flags.verify,
+        baseDir: activeRoot,
+        rollbackOnFail: flags.rollbackOnFail,
+        backupPath,
+        contextRadius: flags.context,
+      });
+    }
+
+    let staged: string[] | undefined;
+    if (flags.stage && !applyFailed && (!verification || verification.ok)) {
+      const touched = results
+        .filter((r) => r.status === "changed")
+        .flatMap((r) => (r.renamedTo ? [r.path, r.renamedTo] : [r.path]));
+      if (touched.length > 0) {
+        const st = stageGitFiles(touched, activeRoot);
+        if (st.ok) staged = touched;
+        else if (!isStructuredOutput(flags))
+          log.warn(`git add failed: ${st.output}`);
+      }
+    }
+
     if (isStructuredOutput(flags)) {
       emitReport({
         flags,
@@ -459,16 +653,72 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
         parseErrors: errors,
         files: results,
         backupPath,
+        verification,
+        staged,
       });
     } else {
       printSummary(results);
+      if (verification) {
+        if (verification.ok) {
+          log.success(`Verification passed: ${verification.command}`);
+        } else {
+          log.error(
+            `Verification failed (${verification.exitCode}): ${verification.command}`,
+          );
+          if (verification.rolledBack)
+            log.warn("Backup automatically restored.");
+        }
+      }
+      if (staged) log.info(`Staged ${staged.length} file(s) with git add.`);
     }
-    process.exitCode = results.some((r) => r.status === "error") ? 1 : 0;
+    const overallOk = !applyFailed && (!verification || verification.ok);
+    if (flags.notify) {
+      await notifyOs(
+        overallOk ? "rpatch applied" : "rpatch failed",
+        `${results.filter((r) => r.status === "changed").length} file(s) changed`,
+      );
+    }
+    process.exitCode = overallOk ? 0 : 1;
     return;
   }
 
-  startReviewServer(patches, preview, flags, activeRoot, {
+  if (!flags.ui) {
+    const tuiRes = await runTuiReview(
+      activePatches,
+      preview,
+      flags,
+      activeRoot,
+    );
+    if (tuiRes.action === "cancel") {
+      log.warn("Review cancelled — no files were written.");
+      return;
+    }
+    if (tuiRes.action === "apply") {
+      const results = applyPatches(activePatches, {
+        write: true,
+        approved: tuiRes.approved,
+        exact: flags.exact,
+        baseDir: activeRoot,
+        expectedHashes: effectiveExpectedHashes,
+        pathPolicy,
+      });
+      printSummary(results);
+      const ok = results.every((r) => r.status !== "error");
+      if (flags.notify) {
+        await notifyOs(
+          ok ? "rpatch applied" : "rpatch failed",
+          `${results.length} file(s) processed`,
+        );
+      }
+      process.exitCode = ok ? 0 : 1;
+      return;
+    }
+  }
+
+  startReviewServer(activePatches, preview, flags, activeRoot, {
     onApply: (results) => printSummary(results),
+    pathPolicy,
+    expectedHashes: effectiveExpectedHashes,
   });
 }
 

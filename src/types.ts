@@ -1,13 +1,22 @@
 export type PatchFormat = "search-replace" | "unified";
-export type InputFormat = PatchFormat | "diagnostics";
+export type InputFormat = PatchFormat | "mixed" | "diagnostics";
 export type MatchType = "exact" | "trimmed" | "collapsed";
-export type CheckTool = "auto" | "bun" | "tsc" | "biome";
+export type CheckTool =
+  | "auto"
+  | "bun"
+  | "tsc"
+  | "biome"
+  | "test"
+  | "ruff"
+  | "mypy"
+  | "pyright"
+  | "dotnet";
 
 export interface Diagnostic {
   path: string;
   line?: number;
   col?: number;
-  source: "biome" | "tsc";
+  source: "biome" | "tsc" | "bun-test" | "ruff" | "mypy" | "pyright" | "dotnet";
   rule?: string;
   message: string;
 }
@@ -29,7 +38,12 @@ export interface DeleteOp {
   kind: "delete";
 }
 
-export type Op = ReplaceOp | CreateOp | DeleteOp;
+export interface RenameOp {
+  kind: "rename";
+  to: string;
+}
+
+export type Op = ReplaceOp | CreateOp | DeleteOp | RenameOp;
 
 export interface FilePatch {
   path: string;
@@ -64,11 +78,12 @@ export interface OpResult {
 export interface FileApplyResult {
   path: string;
   status: "changed" | "error" | "skipped";
-  action: "modify" | "create" | "delete";
+  action: "modify" | "create" | "delete" | "rename";
   ops: OpResult[];
   error?: string;
   fileHash?: string;
   afterHash?: string;
+  renamedTo?: string;
 }
 
 export interface HunkView {
@@ -79,6 +94,7 @@ export interface HunkView {
   matchType?: MatchType;
   line?: number;
   lines: DiffLine[];
+  replaceLines?: string[];
 }
 
 export interface Payload {
@@ -94,12 +110,57 @@ export interface Payload {
   }>;
 }
 
+export interface PathPolicy {
+  protectedPaths?: readonly string[];
+  allowPaths?: readonly string[];
+  allowProtected?: boolean;
+}
+
+export interface RpatchConfig {
+  protectedPaths?: string[];
+  allowPaths?: string[];
+  exact?: boolean;
+  atomic?: boolean;
+  backup?: boolean;
+  verify?: string | boolean;
+  rollbackOnFail?: boolean;
+  context?: number;
+  notify?: boolean;
+}
+
+export interface BackupManifest {
+  version: 1;
+  createdAt: string;
+  modified: string[];
+  deleted: string[];
+  created: string[];
+  renamed: Array<{ from: string; to: string }>;
+}
+
+export interface RestoreResult {
+  ok: boolean;
+  archivePath: string;
+  restored: string[];
+  removed: string[];
+  errors: string[];
+}
+
+export interface VerificationReport {
+  ok: boolean;
+  command: string;
+  exitCode: number;
+  rolledBack: boolean;
+  output: string;
+  recoverySkeleton?: string;
+}
+
 export interface ApplyOptions {
   write: boolean;
   approved: Set<string> | null;
   exact?: boolean;
   baseDir?: string;
   expectedHashes?: Record<string, string>;
+  pathPolicy?: PathPolicy;
 }
 
 export interface SkeletonResult {
@@ -131,6 +192,7 @@ export interface Flags {
   atomic: boolean;
   exact: boolean;
   ui: boolean;
+  tui: boolean;
   noOpen: boolean;
   help: boolean;
   port: number;
@@ -141,6 +203,20 @@ export interface Flags {
   fromCheck?: CheckTool;
   fromGit: boolean;
   backup?: string | true;
+  clipboard: boolean;
+  copy: boolean;
+  reverse: boolean;
+  undo: boolean;
+  restore?: string | true;
+  verify?: string | true;
+  rollbackOnFail: boolean;
+  stage: boolean;
+  fromCommit?: string;
+  allowProtected: boolean;
+  ignoreHash: boolean;
+  mcp: boolean;
+  prompt: boolean;
+  notify: boolean;
 }
 
 export interface ReportSummary {
@@ -160,6 +236,8 @@ export interface JsonReport {
   parseErrors: string[];
   summary: ReportSummary;
   files: FileApplyResult[];
+  verification?: VerificationReport;
+  staged?: string[];
 }
 
 export type JsonlEvent =
@@ -184,6 +262,8 @@ export type JsonlEvent =
       aborted: boolean;
       backupPath?: string | null;
       summary: ReportSummary;
+      verification?: VerificationReport;
+      staged?: string[];
     }
   | {
       event: "error";

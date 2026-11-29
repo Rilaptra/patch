@@ -1,6 +1,6 @@
 {
   "name": "@rilaptra/patch",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Zero-dependency, Bun-first patch engine and AI agent diff toolkit — SEARCH/REPLACE, unified diff, diagnostics skeleton generator, and interactive Review UI.",
   "keywords": [
     "ai",
@@ -9,8 +9,10 @@
     "cli",
     "diff",
     "llm",
+    "mcp",
     "patch",
     "search-replace",
+    "tui",
     "unified-diff",
     "zero-dependency"
   ],
@@ -53,6 +55,9 @@
     "prepublishOnly": "bun run format:check && bun run typecheck && bun test --parallel && bun run build",
     "test": "bun test --parallel",
     "typecheck": "bun check"
+  },
+  "dependencies": {
+    "@rilaptra/tui": "^1.0.0"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

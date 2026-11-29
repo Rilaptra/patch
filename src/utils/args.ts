@@ -19,7 +19,7 @@ export function shouldRunHeadless(
   env: Record<string, string | undefined> = process.env,
   isStdoutTTY = Boolean(process.stdout.isTTY),
 ): boolean {
-  if (flags.ui) return false;
+  if (flags.ui || flags.tui) return false;
   if (flags.yes || flags.agent || flags.json || flags.jsonl) return true;
   if (!isStdoutTTY) return true;
   return AGENT_ENV_KEYS.some((key) => {
@@ -51,7 +51,19 @@ function parseExpectedHashEntry(
 
 function parseCheckTool(raw: string): CheckTool {
   const v = raw.trim().toLowerCase();
-  if (v === "bun" || v === "tsc" || v === "biome" || v === "auto") return v;
+  if (
+    v === "bun" ||
+    v === "tsc" ||
+    v === "biome" ||
+    v === "test" ||
+    v === "ruff" ||
+    v === "mypy" ||
+    v === "pyright" ||
+    v === "dotnet" ||
+    v === "auto"
+  ) {
+    return v;
+  }
   return "auto";
 }
 
@@ -68,17 +80,43 @@ export function parseArgs(argv: string[]): {
     atomic: false,
     exact: false,
     ui: false,
+    tui: false,
     noOpen: false,
     help: false,
     port: 0,
     context: 3,
     expectedHash: {},
     fromGit: false,
+    clipboard: false,
+    copy: false,
+    reverse: false,
+    undo: false,
+    rollbackOnFail: false,
+    stage: false,
+    allowProtected: false,
+    ignoreHash: false,
+    mcp: false,
+    prompt: false,
+    notify: false,
   };
   let input: string | null = null;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (i === 0 && arg === "undo") {
+      flags.undo = true;
+      if (argv[i + 1] && !argv[i + 1].startsWith("-"))
+        flags.restore = argv[++i];
+      continue;
+    }
+    if (i === 0 && arg === "mcp") {
+      flags.mcp = true;
+      continue;
+    }
+    if (i === 0 && arg === "prompt") {
+      flags.prompt = true;
+      continue;
+    }
     if (arg === "--dry-run") flags.dryRun = true;
     else if (arg === "--yes" || arg === "-y") flags.yes = true;
     else if (arg === "--agent") {
@@ -91,14 +129,34 @@ export function parseArgs(argv: string[]): {
     else if (arg === "--atomic") flags.atomic = true;
     else if (arg === "--exact" || arg === "--no-fuzzy") flags.exact = true;
     else if (arg === "--ui" || arg === "--review") flags.ui = true;
+    else if (arg === "--tui") flags.tui = true;
     else if (arg === "--no-open") flags.noOpen = true;
     else if (arg === "--help" || arg === "-h") flags.help = true;
     else if (arg === "--from-git") flags.fromGit = true;
+    else if (arg.startsWith("--from-commit=")) flags.fromCommit = arg.slice(14);
+    else if (arg === "--from-commit" && argv[i + 1])
+      flags.fromCommit = argv[++i];
     else if (arg === "--from-check") flags.fromCheck = "auto";
     else if (arg.startsWith("--from-check=")) {
       flags.fromCheck = parseCheckTool(arg.slice(13));
     } else if (arg === "--backup") flags.backup = true;
     else if (arg.startsWith("--backup=")) flags.backup = arg.slice(9) || true;
+    else if (arg === "--clipboard" || arg === "-c") flags.clipboard = true;
+    else if (arg === "--copy") flags.copy = true;
+    else if (arg === "--reverse") flags.reverse = true;
+    else if (arg === "--undo") flags.undo = true;
+    else if (arg === "--restore") flags.restore = true;
+    else if (arg.startsWith("--restore="))
+      flags.restore = arg.slice(10) || true;
+    else if (arg === "--verify") flags.verify = true;
+    else if (arg.startsWith("--verify=")) flags.verify = arg.slice(9) || true;
+    else if (arg === "--rollback-on-fail") flags.rollbackOnFail = true;
+    else if (arg === "--stage") flags.stage = true;
+    else if (arg === "--allow-protected") flags.allowProtected = true;
+    else if (arg === "--ignore-hash") flags.ignoreHash = true;
+    else if (arg === "--mcp") flags.mcp = true;
+    else if (arg === "--prompt") flags.prompt = true;
+    else if (arg === "--notify") flags.notify = true;
     else if (arg.startsWith("--port=")) {
       flags.port = Number.parseInt(arg.slice(7), 10) || 0;
     } else if (arg.startsWith("--context=")) {
@@ -124,6 +182,9 @@ ${c.bold("rpatch")} (@rilaptra/patch) — Bun-first bulk patch engine & AI agent
 
 ${c.bold("Usage:")}
   rpatch [patchFile|-] [flags]
+  rpatch undo [archive.tar.gz]
+  rpatch mcp
+  rpatch prompt
 
 ${c.bold("Input:")}
   patchFile              Read patch or diagnostics from a file
@@ -139,21 +200,35 @@ ${c.bold("Flags:")}
   --atomic               All-or-nothing: abort all writes if any block fails
   --exact                Require exact line match (disable fuzzy whitespace fallback)
   --expected-hash=SPEC   Optimistic SHA-256 guard (PATH:SHA256 or SHA256; repeatable)
+  --ignore-hash          Ignore embedded // sha256: comments in patches
   --backup[=FILE]        Save a .tar.gz backup of modified/deleted files before apply
-  --from-check[=TOOL]    Run checker (auto|bun|tsc|biome) and emit patch skeleton
+  --undo / --restore[=F] Restore files from latest (or specified) backup archive
+  --reverse              Invert SEARCH <-> REPLACE (and CREATE <-> DELETE) before apply
+  --verify[=CMD|TOOL]    Run verification command/checker after apply
+  --rollback-on-fail     Auto-restore backup if --verify fails
+  --stage                Run \`git add\` on successfully patched files
+  --clipboard, -c        Read patch/diagnostics directly from OS clipboard
+  --copy                 Copy generated diagnostics skeleton or prompt to clipboard
+  --allow-protected      Override protected path guardrails (.env, lockfiles, .rpatchrc.json)
+  --from-check[=TOOL]    Run checker (auto|bun|tsc|biome|test|ruff|mypy|pyright|dotnet)
   --from-git             Read patch directly from 'git diff' in target directory
+  --from-commit=REF      Read patch from \`git show REF\`
   --dry-run              Preview changes without writing any files
-  --ui                   Force browser Review UI even in non-TTY / agent environments
+  --tui                  Force lightweight terminal Review UI (@rilaptra/tui)
+  --ui                   Force browser Review UI (side-by-side + inline edit)
   --no-open              Do not open the browser automatically in Review UI mode
   --port=N               Port for Review UI server (default: random)
+  --notify               Send native OS toast notification on completion
+  --mcp                  Run zero-dep Model Context Protocol (MCP) server over stdio
+  --prompt               Print compact rpatch AI system-prompt protocol
   --out=FILE             Diagnostics mode: write generated skeleton to a file
   --context=N            Diagnostics mode: context radius per error (1-20, default: 3)
   --help, -h             Show this help message
 
 ${c.bold("Supported formats (auto-detected):")}
-  1. SEARCH/REPLACE blocks   (--- path + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE)
-  2. Git unified diffs       (--- a/path, +++ b/path, @@ hunks)
-  3. Markdown LLM responses  (fenced diff/patch blocks extracted via Bun.markdown)
-  4. Diagnostics (tsc/biome) -> generates editable SEARCH/REPLACE skeletons
+  1. SEARCH/REPLACE blocks   (modify, create, delete, rename + optional // sha256:)
+  2. Git unified diffs       (including /dev/null and rename from/to)
+  3. Mixed patches           (SEARCH/REPLACE + unified diff in the same input)
+  4. Diagnostics             (bun/tsc/biome/test/ruff/mypy/pyright/dotnet -> skeleton)
 `);
 }

@@ -1,5 +1,11 @@
 import type { FilePatch, ParseOutcome } from "../types.js";
 import { normalizePath } from "../utils/path.js";
+import {
+  parseSearchReplace,
+  RE_DELETE,
+  RE_RENAME,
+  RE_SEARCH,
+} from "./searchReplace.js";
 
 export const RE_HUNK = /^@@ -(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))? @@/;
 
@@ -18,10 +24,87 @@ export function parseUnified(lines: string[]): ParseOutcome {
     return file;
   };
 
+  const hasSearchReplace = lines.some((raw) => {
+    const t = raw.replace(/\r$/, "").trim();
+    return RE_SEARCH.test(t) || RE_DELETE.test(t) || RE_RENAME.test(t);
+  });
+  if (hasSearchReplace) {
+    const srLines: string[] = [];
+    const uniLines: string[] = [];
+    let inUni = false;
+    let inSr = false;
+    for (let idx = 0; idx < lines.length; idx++) {
+      const l = lines[idx].replace(/\r$/, "");
+      const t = l.trim();
+      if (inSr) {
+        srLines.push(l);
+        if (/^>{7}\s*REPLACE/i.test(t)) inSr = false;
+        continue;
+      }
+      const nxt = lines[idx + 1]?.replace(/\r$/, "") ?? "";
+      if (
+        /^diff --git /.test(l) ||
+        (/^--- \S+/.test(l) && /^\+\+\+ \S+/.test(nxt))
+      ) {
+        inUni = true;
+        uniLines.push(l);
+        continue;
+      }
+      if (RE_SEARCH.test(t)) {
+        inUni = false;
+        inSr = true;
+        srLines.push(l);
+        continue;
+      }
+      if (RE_DELETE.test(t) || RE_RENAME.test(t)) {
+        inUni = false;
+        srLines.push(l);
+        continue;
+      }
+      if (inUni) {
+        if (/^-{3,}\s+\S+/.test(l) && !/^\+\+\+ \S+/.test(nxt)) {
+          inUni = false;
+          srLines.push(l);
+        } else {
+          uniLines.push(l);
+        }
+      } else {
+        srLines.push(l);
+      }
+    }
+    const sr = parseSearchReplace(srLines);
+    const uni = parseUnified(uniLines);
+    for (const p of [...sr.patches, ...uni.patches]) {
+      getFile(p.path).ops.push(...p.ops);
+    }
+    return {
+      patches: patches.filter((p) => p.ops.length > 0),
+      errors: [...sr.errors, ...uni.errors],
+    };
+  }
+
+  let pendingRenameFrom: string | null = null;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i].replace(/\r$/, "");
     const trimmed = line.trim();
+
+    const renameFrom = /^rename from (.+)$/.exec(line);
+    if (renameFrom) {
+      pendingRenameFrom = normalizePath(renameFrom[1]);
+      i++;
+      continue;
+    }
+    const renameTo = /^rename to (.+)$/.exec(line);
+    if (renameTo) {
+      const dest = normalizePath(renameTo[1]);
+      if (pendingRenameFrom && dest) {
+        getFile(pendingRenameFrom).ops.push({ kind: "rename", to: dest });
+      }
+      pendingRenameFrom = null;
+      i++;
+      continue;
+    }
 
     if (
       trimmed === "" ||
@@ -58,13 +141,28 @@ export function parseUnified(lines: string[]): ParseOutcome {
       continue;
     }
 
-    const target = normalizePath(newIsNull ? oldHeader[1] : newHeader[1]);
+    const oldTarget = oldIsNull ? null : normalizePath(oldHeader[1]);
+    const newTarget = newIsNull ? null : normalizePath(newHeader[1]);
+    const isRenamedDiff = Boolean(
+      oldTarget && newTarget && oldTarget !== newTarget,
+    );
+    const target = newIsNull
+      ? oldTarget
+      : isRenamedDiff
+        ? oldTarget
+        : newTarget;
     if (!target) {
       errors.push(`Invalid target path (line ${i + 2})`);
       i += 2;
       continue;
     }
     const file = getFile(target);
+    if (isRenamedDiff && newTarget) {
+      const alreadyRenamed = file.ops.some(
+        (o) => o.kind === "rename" && o.to === newTarget,
+      );
+      if (!alreadyRenamed) file.ops.push({ kind: "rename", to: newTarget });
+    }
     i += 2;
 
     if (oldIsNull) {
@@ -108,7 +206,8 @@ export function parseUnified(lines: string[]): ParseOutcome {
       const oldSeg: string[] = [];
       const newSeg: string[] = [];
       let remaining = oldCount + newCount;
-      while (i < lines.length && remaining > 0) {
+      // Keep reading diff-prefixed lines even if hunk counts slightly drift
+      while (i < lines.length) {
         const cl = lines[i].replace(/\r$/, "");
         if (/^(diff --git |--- |\+\+\+ )/.test(cl) || RE_HUNK.test(cl)) break;
         if (cl.startsWith("+")) {
@@ -122,7 +221,7 @@ export function parseUnified(lines: string[]): ParseOutcome {
           newSeg.push(cl.slice(1));
           remaining -= 2;
         } else if (cl === "") {
-          // Handle missing leading space on blank context lines from LLM copy-paste
+          if (remaining <= 0) break;
           oldSeg.push("");
           newSeg.push("");
           remaining -= 2;

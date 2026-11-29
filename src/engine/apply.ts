@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -9,7 +10,6 @@ import { dirname } from "node:path";
 
 import type {
   ApplyOptions,
-  BackupResult,
   FileApplyResult,
   FilePatch,
   MatchType,
@@ -17,7 +17,10 @@ import type {
   OpResult,
   ReplaceOp,
 } from "../types.js";
+import { checkPathPolicy } from "../utils/config.js";
 import { detectEol, hashContent, opId, safeAbsPath } from "../utils/path.js";
+
+export { createBackupArchive } from "./rollback.js";
 
 export type EqFn = (a: string, b: string) => boolean;
 
@@ -168,7 +171,9 @@ export function applyPatches(
       ? "create"
       : patch.ops.some((o) => o.kind === "delete")
         ? "delete"
-        : "modify";
+        : patch.ops.some((o) => o.kind === "rename")
+          ? "rename"
+          : "modify";
 
     const abs = safeAbsPath(patch.path, baseDir);
     if (!abs) {
@@ -182,11 +187,24 @@ export function applyPatches(
       return;
     }
 
+    const policyErr = checkPathPolicy(patch.path, opts.pathPolicy);
+    if (policyErr) {
+      results.push({
+        path: patch.path,
+        status: "error",
+        ops: [],
+        action,
+        error: policyErr,
+      });
+      return;
+    }
+
     let lines: string[] | null = null;
     let eol: "\r\n" | "\n" = "\n";
     let endsNL = true;
     let failed = false;
     let deleteFlag = false;
+    let renameTarget: string | null = null;
     let fileHash: string | undefined;
     const opResults: OpResult[] = [];
 
@@ -271,6 +289,42 @@ export function applyPatches(
         return;
       }
 
+      if (op.kind === "rename") {
+        if (!existsSync(abs)) {
+          opResults.push({ id, ok: false, error: "File not found" });
+          failed = true;
+          return;
+        }
+        const destAbs = safeAbsPath(op.to, baseDir);
+        if (!destAbs) {
+          opResults.push({
+            id,
+            ok: false,
+            error: "Invalid rename destination path",
+          });
+          failed = true;
+          return;
+        }
+        const destPolicyErr = checkPathPolicy(op.to, opts.pathPolicy);
+        if (destPolicyErr) {
+          opResults.push({ id, ok: false, error: destPolicyErr });
+          failed = true;
+          return;
+        }
+        if (existsSync(destAbs) && destAbs !== abs) {
+          opResults.push({
+            id,
+            ok: false,
+            error: `Destination already exists: ${op.to}`,
+          });
+          failed = true;
+          return;
+        }
+        renameTarget = op.to;
+        opResults.push({ id, ok: true });
+        return;
+      }
+
       if (!ensureLoaded()) {
         opResults.push({ id, ok: false, error: "File not found" });
         failed = true;
@@ -310,14 +364,27 @@ export function applyPatches(
     }
 
     let afterHash: string | undefined;
+    const finalAbs = renameTarget
+      ? (safeAbsPath(renameTarget, baseDir) ?? abs)
+      : abs;
+
     if (!deleteFlag && lines !== null) {
       const body = (lines as string[]).join("\n") + (endsNL ? "\n" : "");
       const finalText =
         (eol as "\r\n" | "\n") === "\r\n" ? body.replace(/\n/g, "\r\n") : body;
       afterHash = hashContent(finalText);
       if (opts.write) {
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, finalText);
+        mkdirSync(dirname(finalAbs), { recursive: true });
+        writeFileSync(finalAbs, finalText);
+        if (renameTarget && finalAbs !== abs && existsSync(abs)) {
+          rmSync(abs);
+        }
+      }
+    } else if (renameTarget && !deleteFlag) {
+      afterHash = fileHash;
+      if (opts.write && finalAbs !== abs && existsSync(abs)) {
+        mkdirSync(dirname(finalAbs), { recursive: true });
+        renameSync(abs, finalAbs);
       }
     } else if (deleteFlag && opts.write && existsSync(abs)) {
       rmSync(abs);
@@ -330,32 +397,9 @@ export function applyPatches(
       action,
       fileHash,
       afterHash,
+      ...(renameTarget ? { renamedTo: renameTarget } : {}),
     });
   });
 
   return results;
-}
-
-export async function createBackupArchive(
-  patches: FilePatch[],
-  baseDir: string,
-  outPath: string,
-): Promise<BackupResult | null> {
-  const entries: Record<string, Uint8Array> = {};
-  const files: string[] = [];
-
-  for (const patch of patches) {
-    const abs = safeAbsPath(patch.path, baseDir);
-    if (!abs || !existsSync(abs)) continue;
-    entries[patch.path] = new Uint8Array(readFileSync(abs));
-    files.push(patch.path);
-  }
-
-  if (files.length === 0) return null;
-
-  mkdirSync(dirname(outPath), { recursive: true });
-  const archive = new Bun.Archive(entries, { compress: "gzip" });
-  const bytes = await archive.bytes();
-  await Bun.write(outPath, bytes);
-  return { path: outPath, files };
 }
