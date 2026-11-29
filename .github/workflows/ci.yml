@@ -45,6 +45,7 @@ jobs:
         run: bun run build
 
       - name: ESM & CLI smoke check
+        shell: bash
         run: |
           bun -e "import('./dist/index.js').then(m => { if (!m.applyPatches || !m.parseSearchReplace || !m.parseUnified || !m.buildSkeleton) process.exit(1); console.log('Exports:', Object.keys(m).length); })"
           bun ./dist/cli.js --help >/dev/null

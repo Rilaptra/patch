@@ -33,7 +33,7 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "rpatch": "./dist/cli.js"
+    "rpatch": "dist/cli.js"
   },
   "exports": {
     ".": {
