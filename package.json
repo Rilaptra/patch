@@ -1,6 +1,6 @@
 {
   "name": "@rilaptra/patch",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Zero-dependency, Bun-first patch engine and AI agent diff toolkit — SEARCH/REPLACE, unified diff, diagnostics skeleton generator, and interactive Review UI.",
   "keywords": [
     "ai",
