@@ -18,8 +18,6 @@ jobs:
   release:
     name: Quality, publish, tag & release
     runs-on: ubuntu-latest
-    env:
-      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
 
     steps:
       - name: Checkout (full history for tags)
@@ -35,7 +33,10 @@ jobs:
       - name: Setup Node.js (npm publish CLI)
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
+
+      - name: Update npm CLI (OIDC Trusted Publishing)
+        run: npm install -g npm@latest
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -80,19 +81,10 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Warn about missing NPM_TOKEN secret
-        if: steps.version.outputs.exists == 'false' && env.HAS_NPM_TOKEN == 'false'
-        run: |
-          echo "::warning::NPM_TOKEN secret is not configured — skipping npmjs.org publish."
-
       - name: Publish to npmjs.org (before tagging)
-        if: steps.version.outputs.exists == 'false' && env.HAS_NPM_TOKEN == 'true' && steps.npm_state.outputs.published != 'true'
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/.npmrc-npmjs
+        if: steps.version.outputs.exists == 'false' && steps.npm_state.outputs.published != 'true'
         run: |
-          echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > "$NPM_CONFIG_USERCONFIG"
-          npm publish --access public --provenance
+          npm publish --access public
           echo "Published ${{ steps.version.outputs.version }} to npmjs.org"
 
       - name: Publish to GitHub Packages
