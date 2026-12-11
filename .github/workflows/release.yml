@@ -53,27 +53,29 @@ jobs:
       - name: Build (dist)
         run: bun run build
 
-      - name: Read package version
+      - name: Read package version & check release state
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(bun -p "require('./package.json').version")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
           if git rev-parse "v$VERSION" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
           else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Stop if this version was already released
-        if: steps.version.outputs.exists == 'true'
-        run: |
-          echo "Tag ${{ steps.version.outputs.tag }} already exists — nothing to release."
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check npm registry for existing version
         id: npm_state
-        if: steps.version.outputs.exists == 'false'
         run: |
           if npm view "@rilaptra/patch@${{ steps.version.outputs.version }}" version >/dev/null 2>&1; then
             echo "published=true" >> "$GITHUB_OUTPUT"
@@ -81,14 +83,13 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish to npmjs.org (before tagging)
-        if: steps.version.outputs.exists == 'false' && steps.npm_state.outputs.published != 'true'
+      - name: Publish to npmjs.org
+        if: steps.npm_state.outputs.published != 'true'
         run: |
           npm publish --access public
           echo "Published ${{ steps.version.outputs.version }} to npmjs.org"
 
       - name: Publish to GitHub Packages
-        if: steps.version.outputs.exists == 'false'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/.npmrc-ghpkg
@@ -105,14 +106,14 @@ jobs:
             echo "Published ${{ steps.version.outputs.version }} to GitHub Packages"
           fi
 
-      - name: Create and push tag
-        if: steps.version.outputs.exists == 'false'
+      - name: Create and push tag (if missing)
+        if: steps.version.outputs.tag_exists == 'false'
         run: |
           git tag "${{ steps.version.outputs.tag }}"
           git push origin "${{ steps.version.outputs.tag }}"
 
-      - name: Extract changelog for this version
-        if: steps.version.outputs.exists == 'false'
+      - name: Extract release notes
+        if: steps.version.outputs.release_exists == 'false'
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           awk -v ver="$VERSION" '
@@ -125,12 +126,13 @@ jobs:
             echo "_No changelog entry found for v$VERSION — see [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)._" > release-notes.md
           fi
 
-      - name: Create GitHub Release
-        if: steps.version.outputs.exists == 'false'
+      - name: Create GitHub Release (if missing)
+        if: steps.version.outputs.release_exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ steps.version.outputs.tag }}" \
             --title "v${{ steps.version.outputs.version }}" \
             --target "$GITHUB_SHA" \
+            --latest \
             --notes-file release-notes.md
