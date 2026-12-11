@@ -105,7 +105,7 @@ describe("rpatch CLI end-to-end", () => {
     );
 
     const dryProc = Bun.spawnSync(
-      ["bun", cliPath, patchFile, "--dry-run", "--json"],
+      [process.execPath, cliPath, patchFile, "--dry-run", "--json"],
       {
         cwd: dir,
         stdout: "pipe",
@@ -127,7 +127,13 @@ describe("rpatch CLI end-to-end", () => {
 
     const backupPath = join(dir, "before.tar.gz");
     const applyProc = Bun.spawnSync(
-      ["bun", cliPath, patchFile, "--agent", `--backup=${backupPath}`],
+      [
+        process.execPath,
+        cliPath,
+        patchFile,
+        "--agent",
+        `--backup=${backupPath}`,
+      ],
       {
         cwd: dir,
         stdout: "pipe",
@@ -181,11 +187,14 @@ describe("rpatch CLI end-to-end", () => {
       ].join("\n"),
     );
 
-    const proc = Bun.spawnSync(["bun", cliPath, patchFile, "--agent"], {
-      cwd: dir,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const proc = Bun.spawnSync(
+      [process.execPath, cliPath, patchFile, "--agent"],
+      {
+        cwd: dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
     expect(proc.exitCode).toBe(1);
     const report = JSON.parse(proc.stdout.toString()) as {
       ok: boolean;
@@ -223,7 +232,14 @@ describe("rpatch CLI end-to-end", () => {
     ].join("\n");
 
     const proc = Bun.spawnSync(
-      ["bun", cliPath, "-", "--yes", "--jsonl", `--cwd=${targetDir}`],
+      [
+        process.execPath,
+        cliPath,
+        "-",
+        "--yes",
+        "--jsonl",
+        `--cwd=${targetDir}`,
+      ],
       {
         cwd: workDir,
         stdin: new TextEncoder().encode(stdinPatch),

@@ -382,7 +382,7 @@ describe("CLI mixed format & rpatch setup", () => {
       "+export const b = 2;",
     ].join("\n");
 
-    const proc = Bun.spawnSync(["bun", cliPath, "-", "--agent"], {
+    const proc = Bun.spawnSync([process.execPath, cliPath, "-", "--agent"], {
       cwd: dir,
       stdin: new TextEncoder().encode(mixed),
       stdout: "pipe",
@@ -462,7 +462,7 @@ describe("CLI mixed format & rpatch setup", () => {
     }
 
     const cliRes = Bun.spawnSync(
-      ["bun", cliPath, "setup", "antigravity", "--local", "--json"],
+      [process.execPath, cliPath, "setup", "antigravity", "--local", "--json"],
       { cwd: dir, stdout: "pipe", stderr: "pipe" },
     );
     expect(cliRes.exitCode).toBe(0);

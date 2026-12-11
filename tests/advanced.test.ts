@@ -297,7 +297,7 @@ describe("MCP server protocol & CLI v1.1 flags", () => {
 
     const proc = Bun.spawnSync(
       [
-        "bun",
+        process.execPath,
         cliPath,
         "-",
         "--agent",
