@@ -18,6 +18,7 @@ export { buildPayload, diffLines, formatDryRun } from "./engine/diffLines.js";
 export {
   BACKUP_MANIFEST_NAME,
   findLatestBackup,
+  listBackups,
   restoreBackupArchive,
   reversePatches,
 } from "./engine/rollback.js";
@@ -40,6 +41,18 @@ export {
 export { parseUnified } from "./parsers/unified.js";
 export { REVIEW_HTML } from "./server/reviewHtml.js";
 export { openBrowser, startReviewServer } from "./server/reviewServer.js";
+export type {
+  AgentSetupOptions,
+  AgentSetupResult,
+  McpLaunchConfig,
+  SetupLaunchMode,
+  SetupTarget,
+} from "./setup/agentSetup.js";
+export {
+  buildRpatchPluginFiles,
+  resolveMcpLaunchConfig,
+  runAgentSetup,
+} from "./setup/agentSetup.js";
 export { notifyOs, runTuiHomeMenu, runTuiReview } from "./tui/interactive.js";
 export type * from "./types.js";
 export {

@@ -140,7 +140,10 @@ export function runCheck(
   };
 }
 
-export function runGitDiff(baseDir = process.cwd()): CheckRunResult {
+export function runGitDiff(
+  baseDir = process.cwd(),
+  opts?: { staged?: boolean; paths?: string[] },
+): CheckRunResult {
   const gitBin = Bun.which("git");
   if (!gitBin) {
     return {
@@ -150,7 +153,12 @@ export function runGitDiff(baseDir = process.cwd()): CheckRunResult {
       exitCode: 127,
     };
   }
-  return spawnCommand([gitBin, "diff"], baseDir);
+  const cmd = [gitBin, "diff"];
+  if (opts?.staged) cmd.push("--cached");
+  if (opts?.paths && opts.paths.length > 0) {
+    cmd.push("--", ...opts.paths);
+  }
+  return spawnCommand(cmd, baseDir);
 }
 
 export function runGitCommitDiff(

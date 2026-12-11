@@ -67,6 +67,14 @@ function parseCheckTool(raw: string): CheckTool {
   return "auto";
 }
 
+function parseSetupTarget(
+  raw: string | undefined,
+): "antigravity" | "claude" | "cursor" | "all" {
+  const v = raw?.trim().toLowerCase();
+  if (v === "claude" || v === "cursor" || v === "all") return v;
+  return "antigravity";
+}
+
 export function parseArgs(argv: string[]): {
   input: string | null;
   flags: Flags;
@@ -98,6 +106,11 @@ export function parseArgs(argv: string[]): {
     mcp: false,
     prompt: false,
     notify: false,
+    setup: false,
+    setupTarget: "antigravity",
+    setupLocal: false,
+    setupMode: "auto",
+    setupUninstall: false,
   };
   let input: string | null = null;
 
@@ -115,6 +128,13 @@ export function parseArgs(argv: string[]): {
     }
     if (i === 0 && arg === "prompt") {
       flags.prompt = true;
+      continue;
+    }
+    if (i === 0 && arg === "setup") {
+      flags.setup = true;
+      if (argv[i + 1] && !argv[i + 1].startsWith("-")) {
+        flags.setupTarget = parseSetupTarget(argv[++i]);
+      }
       continue;
     }
     if (arg === "--dry-run") flags.dryRun = true;
@@ -157,6 +177,10 @@ export function parseArgs(argv: string[]): {
     else if (arg === "--mcp") flags.mcp = true;
     else if (arg === "--prompt") flags.prompt = true;
     else if (arg === "--notify") flags.notify = true;
+    else if (arg === "--local") flags.setupLocal = true;
+    else if (arg === "--dev") flags.setupMode = "dev";
+    else if (arg === "--bunx") flags.setupMode = "bunx";
+    else if (arg === "--uninstall") flags.setupUninstall = true;
     else if (arg.startsWith("--port=")) {
       flags.port = Number.parseInt(arg.slice(7), 10) || 0;
     } else if (arg.startsWith("--context=")) {
@@ -185,6 +209,7 @@ ${c.bold("Usage:")}
   rpatch undo [archive.tar.gz]
   rpatch mcp
   rpatch prompt
+  rpatch setup [antigravity|claude|cursor|all] [--local] [--dev|--bunx] [--uninstall]
 
 ${c.bold("Input:")}
   patchFile              Read patch or diagnostics from a file

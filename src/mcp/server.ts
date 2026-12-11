@@ -1,5 +1,6 @@
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { applyPatches } from "../engine/apply.js";
 import {
@@ -11,15 +12,30 @@ import {
 import {
   createBackupArchive,
   findLatestBackup,
+  listBackups,
   restoreBackupArchive,
   reversePatches,
 } from "../engine/rollback.js";
-import { verifyAndMaybeRollback } from "../engine/verify.js";
+import {
+  runVerificationCommand,
+  verifyAndMaybeRollback,
+} from "../engine/verify.js";
 import { preprocessMarkdownInput } from "../parsers/detect.js";
 import { buildSkeleton, parseDiagnostics } from "../parsers/diagnostics.js";
 import { parseAnyPatches } from "../parsers/mixed.js";
 import type { CheckTool, PathPolicy } from "../types.js";
-import { DEFAULT_PROTECTED_PATHS, loadConfig } from "../utils/config.js";
+import {
+  checkPathPolicy,
+  DEFAULT_PROTECTED_PATHS,
+  isPathProtected,
+  loadConfig,
+} from "../utils/config.js";
+import {
+  detectEol,
+  hashContent,
+  normalizePath,
+  safeAbsPath,
+} from "../utils/path.js";
 import { RPATCH_PROMPT_SPEC } from "../utils/promptSpec.js";
 
 export interface JsonRpcRequest {
@@ -36,11 +52,71 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+const BUILTIN_VERIFY_TOOLS = new Set<string>([
+  "auto",
+  "bun",
+  "tsc",
+  "biome",
+  "test",
+  "ruff",
+  "mypy",
+  "pyright",
+  "dotnet",
+]);
+
+function getServerVersion(): string {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    for (const rel of ["../package.json", "../../package.json"]) {
+      const candidate = resolve(here, rel);
+      if (existsSync(candidate)) {
+        const pkg = JSON.parse(readFileSync(candidate, "utf-8")) as {
+          name?: string;
+          version?: string;
+        };
+        if (pkg.name === "@rilaptra/patch" && pkg.version) {
+          return pkg.version;
+        }
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+  return "2.0.1";
+}
+
+function isVerifyRestricted(): boolean {
+  return process.env.RPATCH_MCP_RESTRICT_VERIFY === "1";
+}
+
+function validateVerifySpec(spec: string): string | null {
+  if (!isVerifyRestricted()) return null;
+  if (!BUILTIN_VERIFY_TOOLS.has(spec.trim().toLowerCase())) {
+    return `Custom shell verify command is disabled (RPATCH_MCP_RESTRICT_VERIFY=1). Allowed: ${[...BUILTIN_VERIFY_TOOLS].join(", ")}`;
+  }
+  return null;
+}
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
+const MUTATIVE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+} as const;
+
 const MCP_TOOLS = [
   {
     name: "apply_patch",
     description:
-      "Apply multi-file SEARCH/REPLACE, git unified diff, or mixed patches atomically with SHA-256 guards, optional backup, post-apply verification, rollback, and nearestMatch self-healing.",
+      "Apply multi-file SEARCH/REPLACE, git unified diff, or mixed patches atomically with SHA-256 guards, optional backup, post-apply verification, rollback, and nearestMatch self-healing. atomic: true (default) previews in memory and aborts cleanly with zero disk writes on error, so you can apply multi-file edits directly in 1 call without a separate dry_run_patch.",
+    annotations: MUTATIVE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -78,6 +154,10 @@ const MCP_TOOLS = [
           description:
             "Optional map of relative path -> expected SHA-256 hex digest.",
         },
+        ignoreHash: {
+          type: "boolean",
+          description: "Ignore embedded // sha256: comments in patch text.",
+        },
         verify: {
           type: "string",
           description:
@@ -87,6 +167,11 @@ const MCP_TOOLS = [
           type: "boolean",
           description:
             "Automatically restore backup if post-apply verification fails.",
+        },
+        contextRadius: {
+          type: "number",
+          description:
+            "Context lines for recoverySkeleton if verification fails (default: 3).",
         },
         stage: {
           type: "boolean",
@@ -104,12 +189,20 @@ const MCP_TOOLS = [
     name: "dry_run_patch",
     description:
       "Validate a multi-file patch in memory and return fileHash, matchType, and nearestMatch without writing to disk.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
         patch: { type: "string" },
         cwd: { type: "string" },
         exact: { type: "boolean" },
+        expectedHashes: {
+          type: "object",
+          additionalProperties: { type: "string" },
+        },
+        reverse: { type: "boolean" },
+        allowProtected: { type: "boolean" },
+        ignoreHash: { type: "boolean" },
       },
       required: ["patch"],
     },
@@ -118,6 +211,7 @@ const MCP_TOOLS = [
     name: "diagnostics_skeleton",
     description:
       "Run typecheck/lint/test (auto, bun, tsc, biome, test, ruff, mypy, pyright, dotnet) or parse raw diagnostics text to emit an editable SEARCH/REPLACE skeleton with SHA-256 hashes.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -132,6 +226,15 @@ const MCP_TOOLS = [
           type: "number",
           description: "Context radius around each diagnostic (default: 3).",
         },
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional relative path/prefix filter.",
+        },
+        maxBlocks: {
+          type: "number",
+          description: "Maximum skeleton blocks to emit (token saver).",
+        },
       },
     },
   },
@@ -139,6 +242,7 @@ const MCP_TOOLS = [
     name: "undo_patch",
     description:
       "Restore files from the latest (or specified) rpatch .tar.gz backup archive.",
+    annotations: MUTATIVE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -153,12 +257,22 @@ const MCP_TOOLS = [
   {
     name: "get_git_diff",
     description:
-      "Read unstaged git diff or a specific git commit diff in the target repository.",
+      "Read unstaged/staged git diff or a specific git commit diff in the target repository.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
         cwd: { type: "string" },
         commit: { type: "string", description: "Optional git ref/commit." },
+        staged: {
+          type: "boolean",
+          description: "Read staged diff (`git diff --cached`).",
+        },
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional path filter for git diff.",
+        },
       },
     },
   },
@@ -166,7 +280,156 @@ const MCP_TOOLS = [
     name: "get_patch_format_guide",
     description:
       "Return the compact rpatch protocol guide for generating flawless patches.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "get_file_hashes",
+    description:
+      "Batch-inspect target files for SHA-256 hash, line count, EOL style, and protected-path status before composing an optimistic-locked patch.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Relative file paths to inspect.",
+        },
+        cwd: { type: "string" },
+      },
+      required: ["paths"],
+    },
+  },
+  {
+    name: "list_backups",
+    description:
+      "List available .rpatch-backup-*.tar.gz archives and their .rpatch-manifest.json metadata.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        limit: {
+          type: "number",
+          description: "Maximum number of backups to return (default: 10).",
+        },
+      },
+    },
+  },
+  {
+    name: "verify_workspace",
+    description:
+      "Run a verification checker or command standalone and optionally generate a recoverySkeleton on failure.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        spec: {
+          type: "string",
+          description:
+            "Checker tool (auto|bun|tsc|biome|test|ruff|mypy|pyright|dotnet) or shell command (default: auto).",
+        },
+        cwd: { type: "string" },
+        generateSkeleton: {
+          type: "boolean",
+          description: "Emit recoverySkeleton from diagnostics on failure.",
+        },
+        context: {
+          type: "number",
+          description: "Context radius for recoverySkeleton (default: 3).",
+        },
+      },
+    },
+  },
+  {
+    name: "get_rpatch_config",
+    description:
+      "Return effective rpatch configuration (.rpatchrc.json / package.json#rpatch) and protected path rules.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+      },
+    },
+  },
+];
+
+const MCP_RESOURCES = [
+  {
+    uri: "rpatch://protocol/spec",
+    name: "rpatch Patch Protocol",
+    description:
+      "Compact SEARCH/REPLACE, Unified Diff, Mixed, and SHA-256 locking rules.",
+    mimeType: "text/markdown",
+  },
+  {
+    uri: "rpatch://config",
+    name: "rpatch Effective Config",
+    description: "Active .rpatchrc.json / package.json#rpatch and path policy.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "rpatch://backups",
+    name: "rpatch Backup Archives",
+    description: "Recent .rpatch-backup-*.tar.gz archives and manifests.",
+    mimeType: "application/json",
+  },
+];
+
+const MCP_PROMPTS = [
+  {
+    name: "atomic-refactor",
+    description:
+      "Plan and apply a multi-file refactor atomically in a single rpatch apply_patch call with verify and rollbackOnFail.",
+    arguments: [
+      {
+        name: "goal",
+        description: "Refactoring goal or change summary.",
+        required: true,
+      },
+      {
+        name: "cwd",
+        description: "Target repository working directory.",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "fix-diagnostics",
+    description:
+      "Run diagnostics_skeleton, edit only REPLACE blocks, and apply atomically with verify + rollbackOnFail.",
+    arguments: [
+      {
+        name: "tool",
+        description:
+          "Checker tool (auto, bun, tsc, biome, test, ruff, mypy, pyright, dotnet).",
+        required: false,
+      },
+      {
+        name: "cwd",
+        description: "Target repository working directory.",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "revert-changes",
+    description:
+      "Inspect rpatch backup archives or invert a git commit diff safely.",
+    arguments: [
+      {
+        name: "commit",
+        description: "Optional git ref/commit to invert if no backup exists.",
+        required: false,
+      },
+      {
+        name: "cwd",
+        description: "Target repository working directory.",
+        required: false,
+      },
+    ],
   },
 ];
 
@@ -203,6 +466,17 @@ async function executeApplyTool(
     );
   }
 
+  const verifySpec =
+    typeof args.verify === "string" && args.verify.trim()
+      ? args.verify.trim()
+      : undefined;
+  if (!forceDryRun && verifySpec) {
+    const verifyErr = validateVerifySpec(verifySpec);
+    if (verifyErr) {
+      return toolResult({ ok: false, error: verifyErr }, true);
+    }
+  }
+
   const text = preprocessMarkdownInput(patchInput);
   const parsed = parseAnyPatches(text);
   if (!parsed.format || parsed.patches.length === 0) {
@@ -235,7 +509,10 @@ async function executeApplyTool(
     args.expectedHashes && typeof args.expectedHashes === "object"
       ? (args.expectedHashes as Record<string, string>)
       : {};
-  const expectedHashes = { ...parsed.embeddedHashes, ...userHashes };
+  const ignoreHash = args.ignoreHash === true;
+  const expectedHashes = ignoreHash
+    ? userHashes
+    : { ...parsed.embeddedHashes, ...userHashes };
   const exact = args.exact === true;
   const atomic = args.atomic !== false;
   const dryRun = forceDryRun || args.dryRun === true;
@@ -269,10 +546,6 @@ async function executeApplyTool(
     );
   }
 
-  const verifySpec =
-    typeof args.verify === "string" && args.verify.trim()
-      ? args.verify.trim()
-      : undefined;
   const rollbackOnFail = args.rollbackOnFail === true;
   let backupPath: string | null = null;
   if (args.backup === true || (verifySpec && rollbackOnFail)) {
@@ -290,6 +563,11 @@ async function executeApplyTool(
     pathPolicy,
   });
 
+  const contextRadius =
+    typeof args.contextRadius === "number" && args.contextRadius > 0
+      ? args.contextRadius
+      : 3;
+
   let verification;
   if (verifySpec) {
     verification = await verifyAndMaybeRollback({
@@ -297,6 +575,7 @@ async function executeApplyTool(
       baseDir,
       rollbackOnFail,
       backupPath,
+      contextRadius,
     });
   }
 
@@ -338,14 +617,15 @@ export async function handleMcpRequest(
   req: JsonRpcRequest,
   defaultCwd = process.cwd(),
 ): Promise<JsonRpcResponse | null> {
-  const id = req.id ?? null;
-
-  if (req.method === "notifications/initialized") {
+  if (req.id === undefined || req.method.startsWith("notifications/")) {
     return null;
   }
+  const id = req.id ?? null;
+
   if (req.method === "ping") {
     return { jsonrpc: "2.0", id, result: {} };
   }
+
   if (req.method === "initialize") {
     const clientVer =
       typeof req.params?.protocolVersion === "string"
@@ -356,14 +636,162 @@ export async function handleMcpRequest(
       id,
       result: {
         protocolVersion: clientVer,
-        capabilities: { tools: {} },
-        serverInfo: { name: "@rilaptra/patch", version: "1.1.0" },
+        capabilities: { tools: {}, resources: {}, prompts: {} },
+        serverInfo: { name: "@rilaptra/patch", version: getServerVersion() },
       },
     };
   }
+
   if (req.method === "tools/list") {
     return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
   }
+
+  if (req.method === "resources/list") {
+    return { jsonrpc: "2.0", id, result: { resources: MCP_RESOURCES } };
+  }
+
+  if (req.method === "resources/read") {
+    const uri = String(req.params?.uri ?? "");
+    if (uri === "rpatch://protocol/spec") {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          contents: [
+            { uri, mimeType: "text/markdown", text: RPATCH_PROMPT_SPEC },
+          ],
+        },
+      };
+    }
+    if (uri === "rpatch://config") {
+      const cfg = loadConfig(defaultCwd);
+      const effectiveProtectedPaths = cfg.protectedPaths ?? [
+        ...DEFAULT_PROTECTED_PATHS,
+      ];
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          contents: [
+            {
+              uri,
+              mimeType: "application/json",
+              text: JSON.stringify(
+                {
+                  cwd: defaultCwd,
+                  config: cfg,
+                  effectiveProtectedPaths,
+                  allowPaths: cfg.allowPaths ?? [],
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        },
+      };
+    }
+    if (uri === "rpatch://backups") {
+      const backups = await listBackups(defaultCwd, 10);
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          contents: [
+            {
+              uri,
+              mimeType: "application/json",
+              text: JSON.stringify({ cwd: defaultCwd, backups }, null, 2),
+            },
+          ],
+        },
+      };
+    }
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+    };
+  }
+
+  if (req.method === "prompts/list") {
+    return { jsonrpc: "2.0", id, result: { prompts: MCP_PROMPTS } };
+  }
+
+  if (req.method === "prompts/get") {
+    const name = String(req.params?.name ?? "");
+    const pArgs = (req.params?.arguments ?? {}) as Record<string, string>;
+    const cwdHint = pArgs.cwd ? ` (cwd: ${pArgs.cwd})` : "";
+
+    if (name === "atomic-refactor") {
+      const goal = pArgs.goal ?? "Apply requested multi-file refactor";
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          description: "Single-call atomic multi-file refactor using rpatch",
+          messages: [
+            {
+              role: "user",
+              content: {
+                type: "text",
+                text: `Refactor goal${cwdHint}: ${goal}\n1. If needed, call get_file_hashes once for target paths.\n2. Combine all edits into ONE apply_patch call (atomic: true, backup: true, verify: "auto", rollbackOnFail: true).\n3. Do not call dry_run_patch first unless explicitly requested.`,
+              },
+            },
+          ],
+        },
+      };
+    }
+
+    if (name === "fix-diagnostics") {
+      const tool = pArgs.tool ?? "auto";
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          description: "Closed-loop diagnostics autofix workflow",
+          messages: [
+            {
+              role: "user",
+              content: {
+                type: "text",
+                text: `Fix diagnostics${cwdHint} using tool="${tool}":\n1. Call diagnostics_skeleton(tool: "${tool}", maxBlocks: 20).\n2. Keep --- headers, // sha256:, and SEARCH blocks verbatim; edit only REPLACE.\n3. Call apply_patch(patch, atomic: true, verify: "${tool}", rollbackOnFail: true).`,
+              },
+            },
+          ],
+        },
+      };
+    }
+
+    if (name === "revert-changes") {
+      const commit = pArgs.commit;
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          description: "Safe rollback via backup archive or patch inversion",
+          messages: [
+            {
+              role: "user",
+              content: {
+                type: "text",
+                text: commit
+                  ? `Revert commit ${commit}${cwdHint}: call get_git_diff(commit: "${commit}") then apply_patch(patch, reverse: true, backup: true, verify: "auto", rollbackOnFail: true).`
+                  : `Revert latest rpatch changes${cwdHint}: call list_backups first, then undo_patch with the chosen archivePath.`,
+              },
+            },
+          ],
+        },
+      };
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: `Unknown prompt: ${name}` },
+    };
+  }
+
   if (req.method === "tools/call") {
     const name = String(req.params?.name ?? "");
     const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
@@ -375,6 +803,7 @@ export async function handleMcpRequest(
         result: await executeApplyTool(args, defaultCwd, false),
       };
     }
+
     if (name === "dry_run_patch") {
       return {
         jsonrpc: "2.0",
@@ -382,6 +811,7 @@ export async function handleMcpRequest(
         result: await executeApplyTool(args, defaultCwd, true),
       };
     }
+
     if (name === "diagnostics_skeleton") {
       const baseDir = resolveTargetCwd(args.cwd, defaultCwd);
       const rawDiag =
@@ -389,15 +819,40 @@ export async function handleMcpRequest(
           ? args.diagnosticsText
           : runCheck(((args.tool as CheckTool) || "auto") as CheckTool, baseDir)
               .output;
-      const diags = parseDiagnostics(rawDiag);
+      let diags = parseDiagnostics(rawDiag);
+      if (Array.isArray(args.paths) && args.paths.length > 0) {
+        const filters = args.paths
+          .map((p) => normalizePath(String(p)))
+          .filter(Boolean);
+        diags = diags.filter((d) =>
+          filters.some((f) => d.path === f || d.path.startsWith(`${f}/`)),
+        );
+      }
+      const totalDiagnostics = diags.length;
+      const maxBlocks =
+        typeof args.maxBlocks === "number" && args.maxBlocks > 0
+          ? Math.floor(args.maxBlocks)
+          : undefined;
+      let truncated = false;
+      if (maxBlocks !== undefined && diags.length > maxBlocks) {
+        diags = diags.slice(0, maxBlocks);
+        truncated = true;
+      }
       const radius = typeof args.context === "number" ? args.context : 3;
       const skel = buildSkeleton(diags, radius, baseDir);
       return {
         jsonrpc: "2.0",
         id,
-        result: toolResult({ ok: true, diagnostics: diags.length, ...skel }),
+        result: toolResult({
+          ok: true,
+          diagnostics: diags.length,
+          totalDiagnostics,
+          truncated,
+          ...skel,
+        }),
       };
     }
+
     if (name === "undo_patch") {
       const baseDir = resolveTargetCwd(args.cwd, defaultCwd);
       const target =
@@ -415,22 +870,178 @@ export async function handleMcpRequest(
         };
       }
       const res = await restoreBackupArchive(target, baseDir);
-      return { jsonrpc: "2.0", id, result: toolResult(res, !res.ok) };
+      const remainingBackups = (await listBackups(baseDir, 50)).length;
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: toolResult({ ...res, remainingBackups }, !res.ok),
+      };
     }
+
     if (name === "get_git_diff") {
       const baseDir = resolveTargetCwd(args.cwd, defaultCwd);
       const commit =
         typeof args.commit === "string" && args.commit.trim()
           ? args.commit.trim()
           : null;
+      const paths = Array.isArray(args.paths)
+        ? args.paths.map(String).filter(Boolean)
+        : undefined;
+      const staged = args.staged === true;
       const res = commit
         ? runGitCommitDiff(commit, baseDir)
-        : runGitDiff(baseDir);
+        : runGitDiff(baseDir, { staged, paths });
       return { jsonrpc: "2.0", id, result: toolResult(res, !res.ok) };
     }
+
     if (name === "get_patch_format_guide") {
       return { jsonrpc: "2.0", id, result: toolResult(RPATCH_PROMPT_SPEC) };
     }
+
+    if (name === "get_file_hashes") {
+      const baseDir = resolveTargetCwd(args.cwd, defaultCwd);
+      if (!existsSync(baseDir)) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: toolResult(
+            { ok: false, error: `Target directory not found: ${baseDir}` },
+            true,
+          ),
+        };
+      }
+      const rawPaths = Array.isArray(args.paths) ? args.paths.map(String) : [];
+      const cfg = loadConfig(baseDir);
+      const policy: PathPolicy = {
+        protectedPaths: cfg.protectedPaths ?? [...DEFAULT_PROTECTED_PATHS],
+        allowPaths: cfg.allowPaths,
+        allowProtected: false,
+      };
+      const files: Record<
+        string,
+        {
+          exists: boolean;
+          sha256?: string;
+          lines?: number;
+          eol?: "\n" | "\r\n";
+          protected: boolean;
+          policyError?: string;
+        }
+      > = {};
+
+      for (const rawPath of rawPaths) {
+        const rel = normalizePath(rawPath) || rawPath;
+        const abs = safeAbsPath(rel, baseDir);
+        const protectedFlag = isPathProtected(rel, policy.protectedPaths);
+        const policyError = checkPathPolicy(rel, policy) ?? undefined;
+        if (!abs || !existsSync(abs)) {
+          files[rel] = {
+            exists: false,
+            protected: protectedFlag,
+            ...(policyError ? { policyError } : {}),
+          };
+          continue;
+        }
+        const raw = readFileSync(abs, "utf-8");
+        const norm = raw.replace(/\r\n/g, "\n");
+        const lineArr = norm.split("\n");
+        if (norm.endsWith("\n")) lineArr.pop();
+        files[rel] = {
+          exists: true,
+          sha256: hashContent(raw),
+          lines: lineArr.length,
+          eol: detectEol(raw),
+          protected: protectedFlag,
+          ...(policyError ? { policyError } : {}),
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: toolResult({ ok: true, cwd: baseDir, files }),
+      };
+    }
+
+    if (name === "list_backups") {
+      const baseDir = resolveTargetCwd(args.cwd, defaultCwd);
+      const limit = typeof args.limit === "number" ? args.limit : 10;
+      const backups = await listBackups(baseDir, limit);
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: toolResult({ ok: true, cwd: baseDir, backups }),
+      };
+    }
+
+    if (name === "verify_workspace") {
+      const baseDir = resolveTargetCwd(args.cwd, defaultCwd);
+      if (!existsSync(baseDir)) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: toolResult(
+            { ok: false, error: `Target directory not found: ${baseDir}` },
+            true,
+          ),
+        };
+      }
+      const spec =
+        typeof args.spec === "string" && args.spec.trim()
+          ? args.spec.trim()
+          : "auto";
+      const verifyErr = validateVerifySpec(spec);
+      if (verifyErr) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: toolResult({ ok: false, error: verifyErr }, true),
+        };
+      }
+      const check = runVerificationCommand(spec, baseDir);
+      let recoverySkeleton: string | undefined;
+      if (!check.ok && args.generateSkeleton === true) {
+        const diags = parseDiagnostics(check.output);
+        if (diags.length > 0) {
+          const skel = buildSkeleton(
+            diags,
+            typeof args.context === "number" ? args.context : 3,
+            baseDir,
+          );
+          if (skel.blocks > 0) recoverySkeleton = skel.skeleton;
+        }
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: toolResult(
+          {
+            ...check,
+            ...(recoverySkeleton ? { recoverySkeleton } : {}),
+          },
+          !check.ok,
+        ),
+      };
+    }
+
+    if (name === "get_rpatch_config") {
+      const baseDir = resolveTargetCwd(args.cwd, defaultCwd);
+      const config = loadConfig(baseDir);
+      const effectiveProtectedPaths = config.protectedPaths ?? [
+        ...DEFAULT_PROTECTED_PATHS,
+      ];
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: toolResult({
+          ok: true,
+          cwd: baseDir,
+          config,
+          effectiveProtectedPaths,
+          allowPaths: config.allowPaths ?? [],
+        }),
+      };
+    }
+
     return {
       jsonrpc: "2.0",
       id,

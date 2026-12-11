@@ -21,12 +21,9 @@ import { verifyAndMaybeRollback } from "./engine/verify.js";
 import { startMcpServer } from "./mcp/server.js";
 import { detectFormat, preprocessMarkdownInput } from "./parsers/detect.js";
 import { buildSkeleton, parseDiagnostics } from "./parsers/diagnostics.js";
-import {
-  extractEmbeddedHashes,
-  parseSearchReplace,
-} from "./parsers/searchReplace.js";
-import { parseUnified } from "./parsers/unified.js";
+import { parseAnyPatches } from "./parsers/mixed.js";
 import { startReviewServer } from "./server/reviewServer.js";
+import { runAgentSetup } from "./setup/agentSetup.js";
 import { notifyOs, runTuiHomeMenu, runTuiReview } from "./tui/interactive.js";
 import type {
   FileApplyResult,
@@ -371,6 +368,38 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
+  if (flags.setup) {
+    const res = runAgentSetup({
+      target: flags.setupTarget,
+      local: flags.setupLocal,
+      mode: flags.setupMode,
+      uninstall: flags.setupUninstall,
+      dryRun: flags.dryRun,
+      cwd: activeRoot,
+    });
+    if (isStructuredOutput(flags)) {
+      writeJsonStdout(res);
+    } else {
+      const action = res.uninstall
+        ? "Uninstalled"
+        : res.dryRun
+          ? "Dry-run setup"
+          : "Installed";
+      log.success(
+        `${action} rpatch (${res.target}, ${res.local ? "local" : "global"}) -> MCP: ${res.mcp.command} ${res.mcp.args.join(" ")}`,
+      );
+      if (res.written.length > 0) {
+        log.info(`Written ${res.written.length} file(s): ${res.written[0]}`);
+      }
+      if (res.removed.length > 0) {
+        log.info(`Removed ${res.removed.length} item(s).`);
+      }
+      for (const note of res.notes) log.warn(note);
+    }
+    process.exitCode = res.ok ? 0 : 1;
+    return;
+  }
+
   if (flags.undo || flags.restore) {
     const target =
       typeof flags.restore === "string"
@@ -501,11 +530,9 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
-  const lines = text.split("\n");
-  const { patches, errors } =
-    format === "search-replace"
-      ? parseSearchReplace(lines)
-      : parseUnified(lines);
+  const parsed = parseAnyPatches(text);
+  const patches = parsed.patches;
+  const errors = [...parsed.errors];
   if (!isStructuredOutput(flags)) {
     for (const e of errors) log.warn(e);
   }
@@ -529,7 +556,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     }
   }
 
-  const embeddedHashes = flags.ignoreHash ? {} : extractEmbeddedHashes(text);
+  const embeddedHashes = flags.ignoreHash ? {} : parsed.embeddedHashes;
   const effectiveExpectedHashes = { ...embeddedHashes, ...flags.expectedHash };
   const pathPolicy: PathPolicy = {
     protectedPaths: config.protectedPaths ?? [...DEFAULT_PROTECTED_PATHS],

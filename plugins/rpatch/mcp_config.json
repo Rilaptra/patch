@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "rpatch": {
+      "command": "rpatch",
+      "args": ["mcp"]
+    }
+  }
+}

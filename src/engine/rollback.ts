@@ -10,6 +10,7 @@ import {
 import { dirname, join } from "node:path";
 
 import type {
+  BackupArchiveInfo,
   BackupManifest,
   BackupResult,
   FilePatch,
@@ -82,6 +83,45 @@ export function findLatestBackup(baseDir = process.cwd()): string | null {
     })
     .sort((a, b) => b.mtime - a.mtime);
   return candidates[0]?.full ?? null;
+}
+
+export async function listBackups(
+  baseDir = process.cwd(),
+  limit = 10,
+): Promise<BackupArchiveInfo[]> {
+  if (!existsSync(baseDir)) return [];
+  const entries = readdirSync(baseDir)
+    .filter((name) => /^\.rpatch-backup-.*\.tar\.gz$/.test(name))
+    .map((name) => {
+      const full = join(baseDir, name);
+      const st = statSync(full);
+      return { name, full, sizeBytes: st.size, mtimeMs: st.mtimeMs };
+    })
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, Math.max(1, limit));
+
+  const results: BackupArchiveInfo[] = [];
+  for (const item of entries) {
+    let manifest: BackupManifest | null = null;
+    try {
+      const bytes = await Bun.file(item.full).bytes();
+      const fileMap = await new Bun.Archive(bytes).files();
+      const mf = fileMap.get(BACKUP_MANIFEST_NAME);
+      if (mf) {
+        manifest = JSON.parse(await mf.text()) as BackupManifest;
+      }
+    } catch {
+      manifest = null;
+    }
+    results.push({
+      path: item.full,
+      name: item.name,
+      sizeBytes: item.sizeBytes,
+      mtime: new Date(item.mtimeMs).toISOString(),
+      manifest,
+    });
+  }
+  return results;
 }
 
 export async function restoreBackupArchive(

@@ -176,6 +176,14 @@ export interface BackupResult {
   files: string[];
 }
 
+export interface BackupArchiveInfo {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  mtime: string;
+  manifest: BackupManifest | null;
+}
+
 export interface CheckRunResult {
   ok: boolean;
   command: string;
@@ -217,6 +225,11 @@ export interface Flags {
   mcp: boolean;
   prompt: boolean;
   notify: boolean;
+  setup: boolean;
+  setupTarget: "antigravity" | "claude" | "cursor" | "all";
+  setupLocal: boolean;
+  setupMode: "auto" | "dev" | "bunx";
+  setupUninstall: boolean;
 }
 
 export interface ReportSummary {

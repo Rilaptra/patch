@@ -31,6 +31,45 @@ bun add -g @rilaptra/patch
 bun add -d @rilaptra/patch
 ```
 
+## Quick Setup for Antigravity & AI Agents (1-Command)
+
+Install the global Antigravity plugin (`~/.gemini/config/plugins/rpatch/`) so `rpatch` MCP, quota-saving rules, and 4 skills are active across **all projects and conversations**:
+
+```powershell
+# Windows (PowerShell)
+bun add -g @rilaptra/patch; rpatch setup
+```
+
+```bash
+# macOS / Linux (Bash)
+bun add -g @rilaptra/patch && rpatch setup
+```
+
+Other targets and modes:
+
+```bash
+rpatch setup claude          # Install skills + MCP into Claude Code
+rpatch setup cursor          # Install MCP + rules into Cursor
+rpatch setup all             # Install for Antigravity, Claude Code, and Cursor
+rpatch setup --local         # Project-local (.agents/plugins/rpatch) instead of global
+rpatch setup --bunx          # Use `bunx @rilaptra/patch mcp` without global install
+rpatch setup --uninstall     # Cleanly remove installed rpatch plugin/skills
+```
+
+**Prompt for Antigravity on another device** (works even on small/fast models with minimal tool calls):
+
+> Install `@rilaptra/patch` globally and configure the rpatch Antigravity plugin by running `bun add -g @rilaptra/patch && rpatch setup` (or `;` in PowerShell), then confirm the output.
+
+## Built-in MCP Server (`rpatch mcp`)
+
+Exposes 10 tools, 3 resources, and 3 prompts over JSON-RPC 2.0 stdio:
+
+- **Tools**: `apply_patch`, `dry_run_patch`, `diagnostics_skeleton`, `undo_patch`, `get_git_diff`, `get_patch_format_guide`, `get_file_hashes`, `list_backups`, `verify_workspace`, `get_rpatch_config`
+- **Resources**: `rpatch://protocol/spec`, `rpatch://config`, `rpatch://backups`
+- **Prompts**: `atomic-refactor`, `fix-diagnostics`, `revert-changes`
+- **Bundled Skills**: `rpatch-atomic-edit`, `rpatch-diagnostics-autofix`, `rpatch-safe-rollback`, `rpatch-review-workflow`
+- **Optional Safety Guard**: set `RPATCH_MCP_RESTRICT_VERIFY=1` to restrict `verify` to built-in checkers (`auto|bun|tsc|biome|test|ruff|mypy|pyright|dotnet`).
+
 ## CLI Usage
 
 ```bash

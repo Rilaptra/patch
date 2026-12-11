@@ -1,0 +1,14 @@
+{
+  "name": "rpatch",
+  "displayName": "rpatch (@rilaptra/patch)",
+  "version": "2.0.1",
+  "description": "Zero-dependency atomic bulk patch engine, polyglot diagnostics autofix, and instant rollback MCP for quota-efficient AI coding.",
+  "author": "Rilaptra",
+  "homepage": "https://github.com/Rilaptra/patch#readme",
+  "repository": "https://github.com/Rilaptra/patch",
+  "suggestedPrompts": [
+    "Fix all typecheck and lint errors in this repo using rpatch diagnostics_skeleton",
+    "Refactor these files atomically in one rpatch apply_patch call with verify and rollbackOnFail",
+    "List recent rpatch backups and restore the latest snapshot safely"
+  ]
+}
