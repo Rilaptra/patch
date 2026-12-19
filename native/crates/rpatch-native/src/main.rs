@@ -8,6 +8,24 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde_json::{Value, json};
 
+fn format_mcp_text(text: &str) -> String {
+    let mut max_ticks = 0usize;
+    let mut cur = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > max_ticks {
+                max_ticks = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat((max_ticks + 1).max(3));
+    let body = text.trim_end_matches(['\r', '\n']);
+    format!("{fence}text\n{body}\n{fence}")
+}
+
 fn write_json(out: &mut impl Write, val: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *out, val)?;
     out.write_all(b"\n")?;
@@ -71,11 +89,11 @@ fn dispatch(method: &str, params: Option<&Value>) -> Result<Value, (i64, String)
                 .unwrap_or_else(|| json!({}));
             match tools::call(name, &args) {
                 Ok(text) => Ok(json!({
-                    "content": [{ "type": "text", "text": text }],
+                    "content": [{ "type": "text", "text": format_mcp_text(&text) }],
                     "isError": false,
                 })),
                 Err(err) => Ok(json!({
-                    "content": [{ "type": "text", "text": err }],
+                    "content": [{ "type": "text", "text": format_mcp_text(&err) }],
                     "isError": true,
                 })),
             }

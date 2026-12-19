@@ -6,6 +6,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+fn unfence(s: &str) -> &str {
+    let ticks = s.bytes().take_while(|&b| b == b'`').count();
+    assert!(ticks >= 3, "expected fenced MCP text, got: {s}");
+    let fence = &s[..ticks];
+    let after_open = s[ticks..]
+        .strip_prefix("text\n")
+        .unwrap_or_else(|| panic!("expected text fence header, got: {s}"));
+    let suffix = format!("\n{fence}");
+    after_open
+        .strip_suffix(&suffix)
+        .unwrap_or_else(|| panic!("expected closing fence, got: {s}"))
+}
+
 fn make_fixture(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -183,7 +196,7 @@ fn stdio_protocol_and_tools() {
     // 5. code_read a.ts
     let r1: Value = serde_json::from_str(lines[4]).unwrap();
     assert_eq!(r1["result"]["isError"], false);
-    let r1_text = r1["result"]["content"][0]["text"].as_str().unwrap();
+    let r1_text = unfence(r1["result"]["content"][0]["text"].as_str().unwrap());
     let mut r1_lines = r1_text.lines();
     let header = r1_lines.next().unwrap();
     assert!(header.starts_with("a.ts blake3:"), "bad header: {header}");
@@ -215,7 +228,7 @@ fn rpatch_tx_atomic_and_guardrails() {
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": { "name": "code_read", "arguments": { "path": "a.ts", "cwd": cwd } }
     })]);
-    let read_text = read_res[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let read_text = unfence(read_res[0]["result"]["content"][0]["text"].as_str().unwrap());
     let read_lines: Vec<&str> = read_text.lines().collect();
     let file_hash = read_lines[0]
         .split_whitespace()
@@ -616,7 +629,7 @@ fn phase2_receipts_and_durable_undo() {
         })],
         &db_path,
     );
-    let read_text = read_res[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let read_text = unfence(read_res[0]["result"]["content"][0]["text"].as_str().unwrap());
     let line2 = read_text.lines().nth(2).unwrap();
     let p: Vec<&str> = line2.splitn(3, '|').collect();
     let anchor2 = format!("{}|{}", p[0], p[1]);
@@ -642,7 +655,7 @@ fn phase2_receipts_and_durable_undo() {
         &db_path,
     );
     assert_eq!(tx_res[0]["result"]["isError"], false, "{:?}", tx_res[0]);
-    let tx_text = tx_res[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let tx_text = unfence(tx_res[0]["result"]["content"][0]["text"].as_str().unwrap());
     let tx_id = tx_text
         .lines()
         .next()
