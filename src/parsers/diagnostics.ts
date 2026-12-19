@@ -13,7 +13,7 @@ export const RE_PYRIGHT_DIAG =
 export const RE_DOTNET_DIAG =
   /^\s*(\S+?)\((\d+),(\d+)\):\s*(?:error|warning)\s+(CS\d+|MSB\d+):\s*(.*?)(?:\s+\[[^\]]+\])?$/;
 export const RE_BUNTEST_STACK =
-  /^\s*at\s+(?:.*?\()?([^():\s][^:]*?):(\d+):(\d+)\)?\s*$/;
+  /^\s*at\s+(?:.*?\()?((?:[A-Za-z]:)?[^():\s][^:]*?):(\d+):(\d+)\)?\s*$/;
 
 export const RE_BIOME_DIAG =
   /^(\S+?)(?::(\d+):(\d+))?\s+(lint\/\S*|format|parse|organizeImports|assist\/\S*|syntax\/\S*|configuration\/\S*)(?:\s+FIXABLE)?\s*━/;

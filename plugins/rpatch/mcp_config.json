@@ -3,6 +3,10 @@
     "rpatch": {
       "command": "rpatch",
       "args": ["mcp"]
+    },
+    "rpatch-native": {
+      "command": "rpatch-native",
+      "args": []
     }
   }
 }

@@ -82,19 +82,30 @@ function getServerVersion(): string {
   } catch {
     // Fallback below
   }
-  return "2.0.1";
+  return "3.0.0";
 }
 
 function isVerifyRestricted(): boolean {
-  return process.env.RPATCH_MCP_RESTRICT_VERIFY === "1";
+  return process.env.RPATCH_MCP_RESTRICT_VERIFY !== "0";
 }
 
 function validateVerifySpec(spec: string): string | null {
   if (!isVerifyRestricted()) return null;
   if (!BUILTIN_VERIFY_TOOLS.has(spec.trim().toLowerCase())) {
-    return `Custom shell verify command is disabled (RPATCH_MCP_RESTRICT_VERIFY=1). Allowed: ${[...BUILTIN_VERIFY_TOOLS].join(", ")}`;
+    return `Custom shell verify command is disabled by default (set RPATCH_MCP_RESTRICT_VERIFY=0 to allow custom commands). Allowed: ${[...BUILTIN_VERIFY_TOOLS].join(", ")}`;
   }
   return null;
+}
+
+function truncateText(
+  text: string,
+  maxChars = 6000,
+): { text: string; truncated: boolean } {
+  if (text.length <= maxChars) return { text, truncated: false };
+  return {
+    text: `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`,
+    truncated: true,
+  };
 }
 
 const READ_ONLY_ANNOTATIONS = {
@@ -438,7 +449,7 @@ function toolResult(data: unknown, isError = false) {
     content: [
       {
         type: "text",
-        text: typeof data === "string" ? data : JSON.stringify(data, null, 2),
+        text: typeof data === "string" ? data : JSON.stringify(data),
       },
     ],
     isError,
@@ -570,13 +581,17 @@ async function executeApplyTool(
 
   let verification;
   if (verifySpec) {
-    verification = await verifyAndMaybeRollback({
+    const rawVer = await verifyAndMaybeRollback({
       spec: verifySpec,
       baseDir,
       rollbackOnFail,
       backupPath,
       contextRadius,
     });
+    const capped = truncateText(rawVer.output);
+    verification = capped.truncated
+      ? { ...rawVer, output: capped.text, outputTruncated: true }
+      : rawVer;
   }
 
   let staged: string[] | undefined;
@@ -855,10 +870,28 @@ export async function handleMcpRequest(
 
     if (name === "undo_patch") {
       const baseDir = resolveTargetCwd(args.cwd, defaultCwd);
-      const target =
-        typeof args.archivePath === "string" && args.archivePath.trim()
-          ? resolve(baseDir, args.archivePath.trim())
-          : findLatestBackup(baseDir);
+      let target: string | null;
+      if (typeof args.archivePath === "string" && args.archivePath.trim()) {
+        const rawArchive = args.archivePath.trim();
+        const safe = safeAbsPath(rawArchive, baseDir);
+        if (!safe || !safe.toLowerCase().endsWith(".tar.gz")) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: toolResult(
+              {
+                ok: false,
+                error:
+                  "Invalid archivePath: must be a .tar.gz file inside target directory.",
+              },
+              true,
+            ),
+          };
+        }
+        target = safe;
+      } else {
+        target = findLatestBackup(baseDir);
+      }
       if (!target) {
         return {
           jsonrpc: "2.0",
@@ -891,7 +924,11 @@ export async function handleMcpRequest(
       const res = commit
         ? runGitCommitDiff(commit, baseDir)
         : runGitDiff(baseDir, { staged, paths });
-      return { jsonrpc: "2.0", id, result: toolResult(res, !res.ok) };
+      const cappedOutput = truncateText(res.output);
+      const payload = cappedOutput.truncated
+        ? { ...res, output: cappedOutput.text, outputTruncated: true }
+        : res;
+      return { jsonrpc: "2.0", id, result: toolResult(payload, !res.ok) };
     }
 
     if (name === "get_patch_format_guide") {
@@ -1010,12 +1047,15 @@ export async function handleMcpRequest(
           if (skel.blocks > 0) recoverySkeleton = skel.skeleton;
         }
       }
+      const capped = truncateText(check.output);
       return {
         jsonrpc: "2.0",
         id,
         result: toolResult(
           {
             ...check,
+            output: capped.text,
+            ...(capped.truncated ? { outputTruncated: true } : {}),
             ...(recoverySkeleton ? { recoverySkeleton } : {}),
           },
           !check.ok,
@@ -1059,25 +1099,23 @@ export async function handleMcpRequest(
 export async function startMcpServer(
   defaultCwd = process.cwd(),
 ): Promise<void> {
+  const decoder = new TextDecoder("utf-8");
   let buffer = "";
   for await (const chunk of process.stdin) {
     buffer +=
       typeof chunk === "string"
         ? chunk
-        : Buffer.from(chunk as Uint8Array).toString("utf-8");
+        : decoder.decode(chunk as Uint8Array, { stream: true });
     let nl = buffer.indexOf("\n");
     while (nl !== -1) {
       const line = buffer.slice(0, nl).trim();
       buffer = buffer.slice(nl + 1);
       if (line) {
+        let req: JsonRpcRequest;
         try {
-          const req = JSON.parse(line) as JsonRpcRequest;
-          const res = await handleMcpRequest(req, defaultCwd);
-          if (res) {
-            process.stdout.write(`${JSON.stringify(res)}\n`);
-          }
+          req = JSON.parse(line) as JsonRpcRequest;
         } catch (err) {
-          const errorRes: JsonRpcResponse = {
+          const parseErr: JsonRpcResponse = {
             jsonrpc: "2.0",
             id: null,
             error: {
@@ -1086,7 +1124,28 @@ export async function startMcpServer(
                 err instanceof Error ? err.message : "Invalid JSON-RPC payload",
             },
           };
-          process.stdout.write(`${JSON.stringify(errorRes)}\n`);
+          process.stdout.write(`${JSON.stringify(parseErr)}\n`);
+          nl = buffer.indexOf("\n");
+          continue;
+        }
+        try {
+          const res = await handleMcpRequest(req, defaultCwd);
+          if (res) {
+            process.stdout.write(`${JSON.stringify(res)}\n`);
+          }
+        } catch (err) {
+          if (req.id !== undefined) {
+            const internalErr: JsonRpcResponse = {
+              jsonrpc: "2.0",
+              id: req.id ?? null,
+              error: {
+                code: -32603,
+                message:
+                  err instanceof Error ? err.message : "Internal MCP error",
+              },
+            };
+            process.stdout.write(`${JSON.stringify(internalErr)}\n`);
+          }
         }
       }
       nl = buffer.indexOf("\n");

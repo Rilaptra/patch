@@ -121,6 +121,12 @@ export async function verifyAndMaybeRollback(params: {
     };
   }
 
+  let rolledBack = false;
+  if (params.rollbackOnFail && params.backupPath) {
+    const res = await restoreBackupArchive(params.backupPath, params.baseDir);
+    rolledBack = res.ok;
+  }
+
   let recoverySkeleton: string | undefined;
   const diags = parseDiagnostics(check.output);
   if (diags.length > 0) {
@@ -130,12 +136,6 @@ export async function verifyAndMaybeRollback(params: {
       params.baseDir,
     );
     if (skel.blocks > 0) recoverySkeleton = skel.skeleton;
-  }
-
-  let rolledBack = false;
-  if (params.rollbackOnFail && params.backupPath) {
-    const res = await restoreBackupArchive(params.backupPath, params.baseDir);
-    rolledBack = res.ok;
   }
 
   return {

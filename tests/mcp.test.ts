@@ -14,8 +14,11 @@ import {
   createBackupArchive,
   handleMcpRequest,
   hashContent,
+  isPathProtected,
   parseAnyPatches,
+  parseDiagnostics,
   runAgentSetup,
+  safeAbsPath,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -216,6 +219,22 @@ describe("MCP server v2 capabilities, notifications, resources, and prompts", ()
     expect(listPayload.backups.length).toBe(1);
     expect(listPayload.backups[0].manifest?.modified).toEqual(["app.ts"]);
 
+    const defaultBlockedVerify = await handleMcpRequest(
+      {
+        id: 61,
+        method: "tools/call",
+        params: {
+          name: "verify_workspace",
+          arguments: { cwd: dir, spec: "echo blocked" },
+        },
+      },
+      dir,
+    );
+    expect((defaultBlockedVerify?.result as { isError: boolean }).isError).toBe(
+      true,
+    );
+
+    process.env.RPATCH_MCP_RESTRICT_VERIFY = "0";
     const okVerify = await handleMcpRequest(
       {
         id: 7,
@@ -267,6 +286,41 @@ describe("MCP server v2 capabilities, notifications, resources, and prompts", ()
       dir,
     );
     expect((blockedVerify?.result as { isError: boolean }).isError).toBe(true);
+  });
+
+  test("undo_patch rejects archivePath outside target dir", async () => {
+    const dir = createTempDir();
+    const res = await handleMcpRequest(
+      {
+        id: 91,
+        method: "tools/call",
+        params: {
+          name: "undo_patch",
+          arguments: { cwd: dir, archivePath: "../outside.tar.gz" },
+        },
+      },
+      dir,
+    );
+    expect((res?.result as { isError: boolean }).isError).toBe(true);
+  });
+
+  test("Windows bun-test stack, case-insensitive protected path, and ..foo.ts", () => {
+    const diags = parseDiagnostics(
+      [
+        "(fail) sample > works",
+        "  at <anonymous> (C:\\path\\to\\app.test.ts:12:5)",
+      ].join("\n"),
+    );
+    expect(diags.length).toBe(1);
+    expect(diags[0].path).toBe("C:/path/to/app.test.ts");
+    expect(diags[0].line).toBe(12);
+    expect(diags[0].col).toBe(5);
+
+    if (process.platform === "win32") {
+      expect(isPathProtected(".ENV")).toBe(true);
+    }
+    const dir = createTempDir();
+    expect(safeAbsPath("..foo.ts", dir)).toBe(join(dir, "..foo.ts"));
   });
 
   test("diagnostics_skeleton supports paths filter and maxBlocks", async () => {
@@ -411,6 +465,7 @@ describe("CLI mixed format & rpatch setup", () => {
       local: true,
       dryRun: true,
       cwd: dir,
+      nativeBinPath: null,
     });
     expect(dry.ok).toBe(true);
     expect(dry.written.length).toBe(8);
@@ -422,6 +477,7 @@ describe("CLI mixed format & rpatch setup", () => {
       target: "antigravity",
       local: true,
       cwd: dir,
+      nativeBinPath: null,
     });
     expect(installed.ok).toBe(true);
     const pluginDir = join(dir, ".agents", "plugins", "rpatch");
@@ -460,6 +516,44 @@ describe("CLI mixed format & rpatch setup", () => {
         true,
       );
     }
+
+    const nativeBin = "C:\\path\\to\\rpatch-native.exe";
+    const nativeInstalled = runAgentSetup({
+      target: "antigravity",
+      local: true,
+      cwd: dir,
+      nativeBinPath: nativeBin,
+    });
+    expect(nativeInstalled.ok).toBe(true);
+    expect(nativeInstalled.written.length).toBe(9);
+    const nativeMcpJson = JSON.parse(
+      readFileSync(join(pluginDir, "mcp_config.json"), "utf-8"),
+    ) as {
+      mcpServers: {
+        rpatch: { command: string; args: string[] };
+        "rpatch-native": { command: string; args: string[] };
+      };
+    };
+    expect(nativeMcpJson.mcpServers["rpatch-native"]).toEqual({
+      command: nativeBin,
+      args: [],
+    });
+    const hooksJson = JSON.parse(
+      readFileSync(join(pluginDir, "hooks.json"), "utf-8"),
+    ) as {
+      "rpatch-native-safety": {
+        PreToolUse: Array<{
+          matcher: string;
+          hooks: Array<{ type: string; command: string; timeout: number }>;
+        }>;
+      };
+    };
+    expect(hooksJson["rpatch-native-safety"].PreToolUse[0].matcher).toBe(
+      "run_command",
+    );
+    expect(
+      hooksJson["rpatch-native-safety"].PreToolUse[0].hooks[0].command,
+    ).toBe(`${nativeBin} hook pre-tool-use`);
 
     const cliRes = Bun.spawnSync(
       [process.execPath, cliPath, "setup", "antigravity", "--local", "--json"],

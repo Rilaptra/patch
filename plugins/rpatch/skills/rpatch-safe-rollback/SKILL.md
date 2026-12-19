@@ -15,3 +15,8 @@ description: >-
 2. **Invert a commit or patch without backup**:
    - Call `get_git_diff` with `cwd` and `commit` (or `staged: true`).
    - Call `apply_patch` with `reverse: true`, `backup: true`, `atomic: true`, and `verify: "auto"`.
+
+## Native Durable Rollback (`rpatch-native`)
+
+- Call `rpatch_receipts` to list recent `rpatch_tx` transactions stored in `%LOCALAPPDATA%\rpatch-native\receipts.redb`.
+- Call `rpatch_undo` with `txId: "latest"` (or a specific `txId`) to reverse the transaction cleanly with conflict detection (`force: true` to override).

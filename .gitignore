@@ -9,3 +9,5 @@ Thumbs.db
 .env.*
 !.env.example
 .rpatch-backup-*.tar.gz
+.rship/
+native/target/

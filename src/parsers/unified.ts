@@ -141,8 +141,12 @@ export function parseUnified(lines: string[]): ParseOutcome {
       continue;
     }
 
-    const oldTarget = oldIsNull ? null : normalizePath(oldHeader[1]);
-    const newTarget = newIsNull ? null : normalizePath(newHeader[1]);
+    const oldTarget = oldIsNull
+      ? null
+      : normalizePath(oldHeader[1], { stripDiffPrefix: true });
+    const newTarget = newIsNull
+      ? null
+      : normalizePath(newHeader[1], { stripDiffPrefix: true });
     const isRenamedDiff = Boolean(
       oldTarget && newTarget && oldTarget !== newTarget,
     );

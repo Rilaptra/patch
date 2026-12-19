@@ -19,3 +19,11 @@ Use the `rpatch` MCP server by default across all projects for multi-file edits,
    - Delete: `--- rel/path.ts` + `>>>>>>> DELETE`
    - Rename: `--- old/path.ts` + `>>>>>>> RENAME new/path.ts`
    - Literal markers in content (e.g. README/tests): use Git Unified Diff (`--- a/...`, `+++ b/...`, `@@ ... @@`); mixed format is supported in one payload.
+
+## `rpatch-native` Rust MCP Tools (10 Tools)
+
+Prefer `rpatch-native` for fast, bounded, deterministic operations:
+
+- Search & Read: `code_query`, `code_read` (blake3 + per-line hashline anchors), `code_outline` (TS/JS/Rust/Python AST), `code_symbol` (cross-workspace definitions).
+- Edit & Undo: `rpatch_tx` (hashline-anchored atomic edits + syntax-regression preflight + `txId` receipt), `rpatch_receipts`, `rpatch_undo` (durable `redb` rollback with conflict detection).
+- Verify & Ship: `workspace_verify` (allowlisted checks), `run_bounded` (no-profile shell + timeout + ANSI strip), `ship_plan` (deterministic SemVer & git blocker plan).

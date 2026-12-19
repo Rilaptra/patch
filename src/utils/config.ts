@@ -16,11 +16,15 @@ export const DEFAULT_PROTECTED_PATHS: readonly string[] = [
 ];
 
 function matchGlob(pattern: string, relPath: string): boolean {
-  const norm = relPath.replace(/\\/g, "/");
-  const glob = new Bun.Glob(pattern);
+  const isWin = process.platform === "win32";
+  const norm = isWin
+    ? relPath.replace(/\\/g, "/").toLowerCase()
+    : relPath.replace(/\\/g, "/");
+  const pat = isWin ? pattern.toLowerCase() : pattern;
+  const glob = new Bun.Glob(pat);
   if (glob.match(norm)) return true;
   // Match bare filename patterns (e.g. ".env") inside nested folders too
-  if (!pattern.includes("/")) {
+  if (!pat.includes("/")) {
     const base = norm.split("/").pop() ?? norm;
     return glob.match(base);
   }

@@ -29,6 +29,7 @@ export interface AgentSetupOptions {
   cwd?: string;
   cliPath?: string;
   homeDir?: string;
+  nativeBinPath?: string | null;
 }
 
 export interface AgentSetupResult {
@@ -75,6 +76,29 @@ function resolveDefaultCliPath(): string {
   const srcCli = resolve(here, "../cli.ts");
   if (existsSync(srcCli)) return toPosix(srcCli);
   return toPosix(resolve(process.cwd(), "src/cli.ts"));
+}
+
+export function resolveNativeBinaryPath(opts?: {
+  nativeBinPath?: string | null;
+  cwd?: string;
+}): string | null {
+  if (opts?.nativeBinPath === null) return null;
+  if (typeof opts?.nativeBinPath === "string" && opts.nativeBinPath.trim()) {
+    return opts.nativeBinPath.trim();
+  }
+  if (Bun.which("rpatch-native")) return "rpatch-native";
+  const binName =
+    process.platform === "win32" ? "rpatch-native.exe" : "rpatch-native";
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../../native/target/release", binName),
+    resolve(here, "../native/target/release", binName),
+    ...(opts?.cwd ? [resolve(opts.cwd, "native/target/release", binName)] : []),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
 }
 
 export function resolveMcpLaunchConfig(opts?: {
@@ -131,6 +155,13 @@ Use the \`rpatch\` MCP server by default across all projects for multi-file edit
    - Delete: \`--- rel/path.ts\` + \`>>>>>>> DELETE\`
    - Rename: \`--- old/path.ts\` + \`>>>>>>> RENAME new/path.ts\`
    - Literal markers in content (e.g. README/tests): use Git Unified Diff (\`--- a/...\`, \`+++ b/...\`, \`@@ ... @@\`); mixed format is supported in one payload.
+
+## \`rpatch-native\` Rust MCP Tools (10 Tools)
+
+Prefer \`rpatch-native\` for fast, bounded, deterministic operations:
+- Search & Read: \`code_query\`, \`code_read\` (blake3 + per-line hashline anchors), \`code_outline\` (TS/JS/Rust/Python AST), \`code_symbol\` (cross-workspace definitions).
+- Edit & Undo: \`rpatch_tx\` (hashline-anchored atomic edits + syntax-regression preflight + \`txId\` receipt), \`rpatch_receipts\`, \`rpatch_undo\` (durable \`redb\` rollback with conflict detection).
+- Verify & Ship: \`workspace_verify\` (allowlisted checks), \`run_bounded\` (no-profile shell + timeout + ANSI strip), \`ship_plan\` (deterministic SemVer & git blocker plan).
 `;
 
 const SKILL_ATOMIC_EDIT = `---
@@ -152,6 +183,11 @@ description: >-
    - Never use placeholders like \`// ... existing code\`. See [patch-protocol.md](./references/patch-protocol.md) only if you need edge-case syntax.
 3. **Apply in 1 call**: Call \`apply_patch\` with \`cwd\`, \`atomic: true\`, \`backup: true\`, and \`verify\` + \`rollbackOnFail: true\` when a checker applies. Skip \`dry_run_patch\` unless preview-only was requested.
 4. **Self-heal on error**: If a block fails, use \`nearestMatch.line\` and \`nearestMatch.snippet\` from the response to fix the \`SEARCH\` block without re-reading the whole file.
+
+## Native Rust Fast Path (\`rpatch-native\`)
+- **Locate & read**: Use \`code_query\`, \`code_outline\`, \`code_symbol\`, and \`code_read\` (returns \`blake3\` + \`<line>|<2hex>|\` hashline anchors).
+- **Atomic edit**: Call \`rpatch_tx\` with hashline-anchored \`ops\` (\`edit\`/\`create\`/\`delete\`/\`rename\`); Tree-sitter syntax-regression preflight (\`strictSyntax: true\`) aborts with 0 disk writes on new syntax errors and records a durable \`txId\`.
+- **Verify**: Call \`workspace_verify\` (allowlisted checks) or \`run_bounded\` (no-profile shell, timeout, bounded output).
 `;
 
 const SKILL_PATCH_PROTOCOL_REF = RPATCH_PROMPT_SPEC;
@@ -189,6 +225,10 @@ description: >-
 2. **Invert a commit or patch without backup**:
    - Call \`get_git_diff\` with \`cwd\` and \`commit\` (or \`staged: true\`).
    - Call \`apply_patch\` with \`reverse: true\`, \`backup: true\`, \`atomic: true\`, and \`verify: "auto"\`.
+
+## Native Durable Rollback (\`rpatch-native\`)
+- Call \`rpatch_receipts\` to list recent \`rpatch_tx\` transactions stored in \`%LOCALAPPDATA%\\rpatch-native\\receipts.redb\`.
+- Call \`rpatch_undo\` with \`txId: "latest"\` (or a specific \`txId\`) to reverse the transaction cleanly with conflict detection (\`force: true\` to override).
 `;
 
 const SKILL_REVIEW_WORKFLOW = `---
@@ -212,6 +252,7 @@ description: >-
 export function buildRpatchPluginFiles(
   mcp: McpLaunchConfig,
   version = getPackageVersion(),
+  nativeBinPath: string | null = null,
 ): Record<string, string> {
   const pluginJson = {
     name: "rpatch",
@@ -229,16 +270,21 @@ export function buildRpatchPluginFiles(
     ],
   };
 
-  const mcpConfig = {
-    mcpServers: {
-      rpatch: {
-        command: mcp.command,
-        args: mcp.args,
-      },
+  const mcpServers: Record<string, { command: string; args: string[] }> = {
+    rpatch: {
+      command: mcp.command,
+      args: mcp.args,
     },
   };
+  if (nativeBinPath) {
+    mcpServers["rpatch-native"] = {
+      command: nativeBinPath,
+      args: [],
+    };
+  }
+  const mcpConfig = { mcpServers };
 
-  return {
+  const files: Record<string, string> = {
     "plugin.json": `${JSON.stringify(pluginJson, null, 2)}\n`,
     "mcp_config.json": `${JSON.stringify(mcpConfig, null, 2)}\n`,
     "rules/AGENTS.md": AGENTS_RULES_MD,
@@ -249,6 +295,31 @@ export function buildRpatchPluginFiles(
     "skills/rpatch-safe-rollback/SKILL.md": SKILL_SAFE_ROLLBACK,
     "skills/rpatch-review-workflow/SKILL.md": SKILL_REVIEW_WORKFLOW,
   };
+
+  if (nativeBinPath) {
+    const quotedBin = nativeBinPath.includes(" ")
+      ? `"${nativeBinPath}"`
+      : nativeBinPath;
+    const hooksJson = {
+      "rpatch-native-safety": {
+        PreToolUse: [
+          {
+            matcher: "run_command",
+            hooks: [
+              {
+                type: "command",
+                command: `${quotedBin} hook pre-tool-use`,
+                timeout: 5,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    files["hooks.json"] = `${JSON.stringify(hooksJson, null, 2)}\n`;
+  }
+
+  return files;
 }
 
 function writeTextIfAllowed(
@@ -268,6 +339,7 @@ function mergeMcpJsonFile(
   mcp: McpLaunchConfig,
   dryRun: boolean,
   written: string[],
+  nativeBinPath: string | null = null,
 ): void {
   let root: Record<string, unknown> = {};
   if (existsSync(jsonPath)) {
@@ -286,13 +358,20 @@ function mergeMcpJsonFile(
     !Array.isArray(root.mcpServers)
       ? (root.mcpServers as Record<string, unknown>)
       : {};
-  root.mcpServers = {
+  const nextServers: Record<string, unknown> = {
     ...existingServers,
     rpatch: {
       command: mcp.command,
       args: mcp.args,
     },
   };
+  if (nativeBinPath) {
+    nextServers["rpatch-native"] = {
+      command: nativeBinPath,
+      args: [],
+    };
+  }
+  root.mcpServers = nextServers;
   writeTextIfAllowed(
     jsonPath,
     `${JSON.stringify(root, null, 2)}\n`,
@@ -313,9 +392,16 @@ function removeMcpEntryFromJsonFile(
       unknown
     >;
     const servers = parsed.mcpServers as Record<string, unknown> | undefined;
-    if (!servers || !("rpatch" in servers)) return;
-    delete servers.rpatch;
-    removed.push(`${jsonPath}#mcpServers.rpatch`);
+    if (!servers) return;
+    let changed = false;
+    for (const key of ["rpatch", "rpatch-native"]) {
+      if (key in servers) {
+        delete servers[key];
+        removed.push(`${jsonPath}#mcpServers.${key}`);
+        changed = true;
+      }
+    }
+    if (!changed) return;
     if (!dryRun) {
       writeFileSync(jsonPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8");
     }
@@ -339,7 +425,11 @@ export function runAgentSetup(opts: AgentSetupOptions = {}): AgentSetupResult {
   const written: string[] = [];
   const removed: string[] = [];
   const notes: string[] = mcp.note ? [mcp.note] : [];
-  const pluginFiles = buildRpatchPluginFiles(mcp);
+  const nativeBinPath = resolveNativeBinaryPath({
+    nativeBinPath: opts.nativeBinPath,
+    cwd,
+  });
+  const pluginFiles = buildRpatchPluginFiles(mcp, undefined, nativeBinPath);
 
   const installAntigravity = target === "antigravity" || target === "all";
   const installClaude = target === "claude" || target === "all";
@@ -394,7 +484,7 @@ export function runAgentSetup(opts: AgentSetupOptions = {}): AgentSetupResult {
           );
         }
       }
-      mergeMcpJsonFile(mcpJsonPath, mcp, dryRun, written);
+      mergeMcpJsonFile(mcpJsonPath, mcp, dryRun, written, nativeBinPath);
     }
   }
 
@@ -409,7 +499,7 @@ export function runAgentSetup(opts: AgentSetupOptions = {}): AgentSetupResult {
       }
       removeMcpEntryFromJsonFile(mcpJsonPath, dryRun, removed);
     } else {
-      mergeMcpJsonFile(mcpJsonPath, mcp, dryRun, written);
+      mergeMcpJsonFile(mcpJsonPath, mcp, dryRun, written, nativeBinPath);
       const mdc = `---\ndescription: Use rpatch MCP for atomic multi-file patches, diagnostics autofix, and rollback\nalwaysApply: true\n---\n\n${AGENTS_RULES_MD}`;
       writeTextIfAllowed(rulePath, mdc, dryRun, written);
     }

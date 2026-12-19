@@ -6,7 +6,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, relative } from "node:path";
 
 import type {
   ApplyOptions,
@@ -145,7 +145,24 @@ export function applyReplaceOp(
         };
       }
     }
-    fileLines.splice(pos, op.search.length, ...op.replace);
+    let replacement = op.replace;
+    if (st.type === "trimmed" || st.type === "collapsed") {
+      const idx = op.search.findIndex((line) => line.trim().length > 0);
+      if (idx !== -1) {
+        const targetIndent = fileLines[pos + idx].match(/^\s*/)?.[0] ?? "";
+        const searchIndent = op.search[idx].match(/^\s*/)?.[0] ?? "";
+        if (targetIndent !== searchIndent) {
+          replacement = op.replace.map((line) => {
+            if (!line.trim()) return line;
+            if (line.startsWith(searchIndent)) {
+              return targetIndent + line.slice(searchIndent.length);
+            }
+            return targetIndent + line.trimStart();
+          });
+        }
+      }
+    }
+    fileLines.splice(pos, op.search.length, ...replacement);
     return { ok: true, matchType: st.type };
   }
 
@@ -187,7 +204,8 @@ export function applyPatches(
       return;
     }
 
-    const policyErr = checkPathPolicy(patch.path, opts.pathPolicy);
+    const relForPolicy = relative(baseDir, abs).replace(/\\/g, "/");
+    const policyErr = checkPathPolicy(relForPolicy, opts.pathPolicy);
     if (policyErr) {
       results.push({
         path: patch.path,
@@ -206,6 +224,7 @@ export function applyPatches(
     let deleteFlag = false;
     let renameTarget: string | null = null;
     let fileHash: string | undefined;
+    let rawOnDisk: string | null = null;
     const opResults: OpResult[] = [];
 
     const expected =
@@ -213,7 +232,7 @@ export function applyPatches(
       (patches.length === 1 ? expectedHashes?.["*"] : undefined);
 
     if (existsSync(abs)) {
-      const rawOnDisk = readFileSync(abs, "utf-8");
+      rawOnDisk = readFileSync(abs, "utf-8");
       fileHash = hashContent(rawOnDisk);
       if (expected && fileHash !== expected.toLowerCase()) {
         results.push({
@@ -239,8 +258,11 @@ export function applyPatches(
 
     const ensureLoaded = (): boolean => {
       if (lines !== null) return true;
-      if (!existsSync(abs)) return false;
-      const raw = readFileSync(abs, "utf-8");
+      if (rawOnDisk === null) {
+        if (!existsSync(abs)) return false;
+        rawOnDisk = readFileSync(abs, "utf-8");
+      }
+      const raw = rawOnDisk;
       eol = detectEol(raw);
       const norm = raw.replace(/\r\n/g, "\n");
       endsNL = norm.endsWith("\n");
@@ -305,13 +327,21 @@ export function applyPatches(
           failed = true;
           return;
         }
-        const destPolicyErr = checkPathPolicy(op.to, opts.pathPolicy);
+        const destRelForPolicy = relative(baseDir, destAbs).replace(/\\/g, "/");
+        const destPolicyErr = checkPathPolicy(
+          destRelForPolicy,
+          opts.pathPolicy,
+        );
         if (destPolicyErr) {
           opResults.push({ id, ok: false, error: destPolicyErr });
           failed = true;
           return;
         }
-        if (existsSync(destAbs) && destAbs !== abs) {
+        const isCaseOnlyRename =
+          process.platform === "win32" &&
+          destAbs.toLowerCase() === abs.toLowerCase() &&
+          destAbs !== abs;
+        if (existsSync(destAbs) && destAbs !== abs && !isCaseOnlyRename) {
           opResults.push({
             id,
             ok: false,
@@ -368,6 +398,12 @@ export function applyPatches(
       ? (safeAbsPath(renameTarget, baseDir) ?? abs)
       : abs;
 
+    const isCaseOnlyRename =
+      Boolean(renameTarget) &&
+      process.platform === "win32" &&
+      finalAbs.toLowerCase() === abs.toLowerCase() &&
+      finalAbs !== abs;
+
     if (!deleteFlag && lines !== null) {
       const body = (lines as string[]).join("\n") + (endsNL ? "\n" : "");
       const finalText =
@@ -375,8 +411,23 @@ export function applyPatches(
       afterHash = hashContent(finalText);
       if (opts.write) {
         mkdirSync(dirname(finalAbs), { recursive: true });
-        writeFileSync(finalAbs, finalText);
-        if (renameTarget && finalAbs !== abs && existsSync(abs)) {
+        const tmpAbs = `${finalAbs}.rpatch.tmp.${process.pid}.${Date.now()}`;
+        try {
+          writeFileSync(tmpAbs, finalText);
+          if (isCaseOnlyRename && existsSync(abs)) {
+            rmSync(abs);
+          }
+          renameSync(tmpAbs, finalAbs);
+        } catch (err) {
+          if (existsSync(tmpAbs)) rmSync(tmpAbs, { force: true });
+          throw err;
+        }
+        if (
+          renameTarget &&
+          finalAbs !== abs &&
+          !isCaseOnlyRename &&
+          existsSync(abs)
+        ) {
           rmSync(abs);
         }
       }
@@ -384,7 +435,13 @@ export function applyPatches(
       afterHash = fileHash;
       if (opts.write && finalAbs !== abs && existsSync(abs)) {
         mkdirSync(dirname(finalAbs), { recursive: true });
-        renameSync(abs, finalAbs);
+        if (isCaseOnlyRename) {
+          const tmpAbs = `${finalAbs}.rpatch.tmp.${process.pid}.${Date.now()}`;
+          renameSync(abs, tmpAbs);
+          renameSync(tmpAbs, finalAbs);
+        } else {
+          renameSync(abs, finalAbs);
+        }
       }
     } else if (deleteFlag && opts.write && existsSync(abs)) {
       rmSync(abs);

@@ -7,24 +7,32 @@ Output code edits directly in rpatch format so they can be applied atomically in
 - Header: `--- relative/posix/path.ts` (no leading `./`)
 - Optional optimistic lock: `// sha256: <64-hex-sha256>` right below the header
 - Modify:
+  ```text
   --- path/to/file.ts
   <<<<<<< SEARCH
   exact verbatim lines with unique surrounding context
   =======
   exact replacement lines
-  > > > > > > > REPLACE
+  >>>>>>> REPLACE
+  ```
 - Create new file (leave SEARCH empty):
+  ```text
   --- path/to/new.ts
   <<<<<<< SEARCH
   =======
   full file contents
-  > > > > > > > REPLACE
+  >>>>>>> REPLACE
+  ```
 - Delete file:
+  ```text
   --- path/to/old.ts
-  > > > > > > > DELETE
+  >>>>>>> DELETE
+  ```
 - Rename / Move file:
+  ```text
   --- old/path.ts
-  > > > > > > > RENAME new/path.ts
+  >>>>>>> RENAME new/path.ts
+  ```
 
 ## 2. Unified Diff & Mixed Format
 
