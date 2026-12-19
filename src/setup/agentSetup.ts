@@ -162,6 +162,12 @@ Prefer \`rpatch-native\` for fast, bounded, deterministic operations:
 - Search & Read: \`code_query\`, \`code_read\` (blake3 + per-line hashline anchors), \`code_outline\` (TS/JS/Rust/Python AST), \`code_symbol\` (cross-workspace definitions).
 - Edit & Undo: \`rpatch_tx\` (hashline-anchored atomic edits + syntax-regression preflight + \`txId\` receipt), \`rpatch_receipts\`, \`rpatch_undo\` (durable \`redb\` rollback with conflict detection).
 - Verify & Ship: \`workspace_verify\` (allowlisted checks), \`run_bounded\` (no-profile shell + timeout + ANSI strip), \`ship_plan\` (deterministic SemVer & git blocker plan).
+
+## Personal Workflow & Safety Guardrails
+
+- **Auto-Commit & Push (\`main\`)**: In repos using \`rpatch\`/\`rship\`, once verification passes, automatically commit (Conventional Commits) and push to \`main\` (never \`master\`, never force-push) unless the user asks not to.
+- **Quota Guardrail (\`<= 5%\`)**: Stop immediately and report if any \`[quota]\` warning shows \`<= 5%\` remaining. Prefer \`rpatch-native\` (\`run_bounded\`, \`code_query\`, \`code_read\`, \`rpatch_tx\`, \`workspace_verify\`) to minimize token overhead, and never start \`/swarm\` unless explicitly requested.
+- **Windows Native Rebuild & Portable Templates**: If \`rpatch-native.exe\` is locked by a running MCP server during \`cargo build --release\`, rename it to \`rpatch-native.old.<ts>.exe\` first. Keep committed \`plugins/rpatch/{mcp_config,hooks}.json\` portable (\`rpatch-native\`); use absolute paths only in \`~/.gemini/config/plugins/rpatch/\`.
 `;
 
 const SKILL_ATOMIC_EDIT = `---
