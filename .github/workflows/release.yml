@@ -18,6 +18,9 @@ jobs:
   release:
     name: Quality, publish, tag & release
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
 
     steps:
       - name: Checkout (full history for tags)
@@ -136,3 +139,38 @@ jobs:
             --target "$GITHUB_SHA" \
             --latest \
             --notes-file release-notes.md
+
+  release-native:
+    name: Build & upload rpatch-native (Windows x64)
+    needs: release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rpatch-native release binary
+        shell: pwsh
+        run: cargo build --release --manifest-path native/Cargo.toml
+
+      - name: Prepare release asset & SHA-256
+        shell: pwsh
+        run: |
+          Copy-Item native/target/release/rpatch-native.exe rpatch-native-windows-x64.exe
+          $hash = (Get-FileHash rpatch-native-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  rpatch-native-windows-x64.exe" | Set-Content -Encoding ascii rpatch-native-windows-x64.exe.sha256
+
+      - name: Upload rpatch-native assets to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ needs.release.outputs.tag }}" `
+            rpatch-native-windows-x64.exe `
+            rpatch-native-windows-x64.exe.sha256 `
+            --clobber
